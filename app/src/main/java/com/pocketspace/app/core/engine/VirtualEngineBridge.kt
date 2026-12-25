@@ -5,6 +5,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
 import android.os.Build
+import android.util.Log
 import com.pocketspace.app.model.AppCategory
 import com.pocketspace.app.model.AppSource
 import com.pocketspace.app.model.HostAppInfo
@@ -23,6 +24,7 @@ sealed class EngineResult {
  * the live native BlackBoxCore instance — zero fake entries or fallback stubs.
  */
 object BlackBoxVirtualEngine {
+    private const val TAG = "PocketSpaceEngine"
     private const val CORE_CLASS = "top.niunaijun.blackbox.BlackBoxCore"
 
     @Volatile
@@ -37,6 +39,12 @@ object BlackBoxVirtualEngine {
 
     val isEngineActive: Boolean
         get() = BlackBoxBootstrap.attached
+
+    val isHiddenApiBypassed: Boolean
+        get() = BlackBoxBootstrap.hiddenApiBypassed
+
+    val hiddenApiError: String?
+        get() = BlackBoxBootstrap.hiddenApiError
 
     val initError: String?
         get() = BlackBoxBootstrap.lastError
@@ -96,13 +104,26 @@ object BlackBoxVirtualEngine {
         return runCatching {
             val result = core.javaClass.getMethod("installGms", Int::class.javaPrimitiveType)
                 .invoke(core, userId)
-            if (extractSuccess(result)) {
+            val rawSuccess = extractSuccess(result)
+            val rawMsg = extractErrorMessage(result)
+            val actuallyInstalled = isGmsInstalled(userId) ||
+                isInstalled("com.google.android.gms", userId) ||
+                isInstalled("com.android.vending", userId) ||
+                listInstalledPackageNames(userId).let { pkgs ->
+                    "com.google.android.gms" in pkgs || "com.android.vending" in pkgs
+                }
+            if (rawSuccess && actuallyInstalled) {
+                Log.i(TAG, "installGms verified for user=$userId")
                 EngineResult.Success("Host Google Play / GMS installed inside Space #$userId")
+            } else if (!rawSuccess) {
+                Log.e(TAG, "installGms failed for user=$userId: $rawMsg")
+                EngineResult.Failure("Host GMS install failed: $rawMsg")
             } else {
-                val reason = extractErrorMessage(result)
-                EngineResult.Failure("Host GMS install failed: $reason")
+                Log.e(TAG, "installGms returned success=true but GMS is NOT registered in user=$userId (msg=$rawMsg)")
+                EngineResult.Failure("Host GMS did NOT register in BlackBox Space #$userId ($rawMsg)")
             }
         }.getOrElse {
+            Log.e(TAG, "installGms error for user=$userId", it)
             EngineResult.Failure("Host GMS install error: ${unwrapCauseMessage(it)}")
         }
     }
@@ -245,6 +266,53 @@ object BlackBoxVirtualEngine {
         }.getOrDefault(false)
     }
 
+    fun listInstalledPackageNames(userId: Int): Set<String> {
+        val core = coreInstance() ?: return emptySet()
+        val names = mutableSetOf<String>()
+        runCatching {
+            @Suppress("UNCHECKED_CAST")
+            val fromApps = core.javaClass.getMethod(
+                "getInstalledApplications",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            ).invoke(core, 0, userId) as? List<ApplicationInfo>
+            fromApps?.forEach { info ->
+                info.packageName?.takeIf { it.isNotBlank() }?.let { names.add(it) }
+            }
+        }
+        runCatching {
+            @Suppress("UNCHECKED_CAST")
+            val fromPkgs = core.javaClass.getMethod(
+                "getInstalledPackages",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            ).invoke(core, 0, userId) as? List<android.content.pm.PackageInfo>
+            fromPkgs?.forEach { pInfo ->
+                pInfo.packageName?.takeIf { it.isNotBlank() }?.let { names.add(it) }
+            }
+        }
+        return names
+    }
+
+    private fun verifyPackageRegistered(packageName: String, userId: Int): Boolean {
+        if (isInstalled(packageName, userId)) return true
+        return packageName in listInstalledPackageNames(userId)
+    }
+
+    private fun resolveArchivePackageName(context: Context?, apkFile: File): String? {
+        if (context == null) return null
+        return runCatching {
+            val pm = context.packageManager
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageArchiveInfo(apkFile.absolutePath, 0)
+            }
+            info?.packageName?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
     fun cloneHostPackage(packageName: String, userId: Int): EngineResult {
         val core = coreInstance()
             ?: return EngineResult.Unavailable(unavailableMessage("Cannot clone app."))
@@ -255,38 +323,82 @@ object BlackBoxVirtualEngine {
                 Int::class.javaPrimitiveType
             )
             val result = method.invoke(core, packageName, userId)
-            if (extractSuccess(result)) {
+            val rawSuccess = extractSuccess(result)
+            val rawMsg = extractErrorMessage(result)
+            val resolvedPkg = extractPackageName(result)?.takeIf { it.isNotBlank() } ?: packageName
+
+            if (!rawSuccess) {
+                Log.e(TAG, "cloneHostPackage($packageName, user=$userId) failed: $rawMsg")
+                return@runCatching EngineResult.Failure("Clone failed: $rawMsg")
+            }
+
+            if (verifyPackageRegistered(resolvedPkg, userId)) {
+                Log.i(TAG, "cloneHostPackage verified: $resolvedPkg in user=$userId")
                 EngineResult.Success(
                     message = "Cloned into Space #$userId",
-                    packageName = extractPackageName(result) ?: packageName
+                    packageName = resolvedPkg
                 )
             } else {
-                EngineResult.Failure("Clone failed: ${extractErrorMessage(result)}")
+                Log.e(TAG, "cloneHostPackage FALSE SUCCESS: $resolvedPkg NOT found in BlackBox user=$userId (msg=$rawMsg)")
+                EngineResult.Failure(
+                    "Clone did NOT register in BlackBox Space #$userId ($resolvedPkg · $rawMsg)"
+                )
             }
         }.getOrElse {
+            Log.e(TAG, "cloneHostPackage($packageName, user=$userId) error", it)
             EngineResult.Failure("Clone error: ${unwrapCauseMessage(it)}")
         }
     }
 
-    fun installApkFile(apkFile: File, userId: Int): EngineResult {
+    fun installApkFile(apkFile: File, userId: Int, context: Context? = null): EngineResult {
         val core = coreInstance()
             ?: return EngineResult.Unavailable(unavailableMessage("Cannot install APK."))
+        if (!apkFile.exists() || apkFile.length() <= 0L) {
+            return EngineResult.Failure("APK file is missing or empty: ${apkFile.name}")
+        }
         return runCatching {
+            val expectedPkg = resolveArchivePackageName(context, apkFile)
+            val beforePkgs = listInstalledPackageNames(userId)
+
             val method = core.javaClass.getMethod(
                 "installPackageAsUser",
                 File::class.java,
                 Int::class.javaPrimitiveType
             )
             val result = method.invoke(core, apkFile, userId)
-            if (extractSuccess(result)) {
+            val rawSuccess = extractSuccess(result)
+            val rawMsg = extractErrorMessage(result)
+            val resolvedPkg = extractPackageName(result)?.takeIf { it.isNotBlank() } ?: expectedPkg
+
+            if (!rawSuccess) {
+                Log.e(TAG, "installApkFile(${apkFile.name}, user=$userId) failed: $rawMsg")
+                return@runCatching EngineResult.Failure("Install failed: $rawMsg")
+            }
+
+            val afterPkgs = listInstalledPackageNames(userId)
+            val verified = if (resolvedPkg != null) {
+                isInstalled(resolvedPkg, userId) || resolvedPkg in afterPkgs
+            } else {
+                afterPkgs.size > beforePkgs.size
+            }
+
+            if (verified) {
+                Log.i(TAG, "installApkFile verified: ${resolvedPkg ?: apkFile.name} in user=$userId")
                 EngineResult.Success(
                     message = "Installed ${apkFile.name} into Space #$userId",
-                    packageName = extractPackageName(result)
+                    packageName = resolvedPkg ?: (afterPkgs - beforePkgs).firstOrNull()
                 )
             } else {
-                EngineResult.Failure("Install failed: ${extractErrorMessage(result)}")
+                Log.e(
+                    TAG,
+                    "installApkFile FALSE SUCCESS: ${apkFile.name} (pkg=$resolvedPkg) NOT found in BlackBox user=$userId (msg=$rawMsg)"
+                )
+                EngineResult.Failure(
+                    "${apkFile.name} was NOT registered by BlackBox (${resolvedPkg ?: "unknown pkg"} · $rawMsg)"
+                )
             }
         }.getOrElse {
+            Log.e(TAG, "installApkFile(${apkFile.name}, user=$userId) error", it)
             EngineResult.Failure("APK install error: ${unwrapCauseMessage(it)}")
         }
     }
@@ -300,7 +412,11 @@ object BlackBoxVirtualEngine {
                 String::class.java,
                 Int::class.javaPrimitiveType
             ).invoke(core, packageName, userId)
-            EngineResult.Success("Uninstalled from Space #$userId")
+            if (verifyPackageRegistered(packageName, userId)) {
+                EngineResult.Failure("Uninstall did not remove $packageName from Space #$userId")
+            } else {
+                EngineResult.Success("Uninstalled from Space #$userId")
+            }
         }.getOrElse {
             EngineResult.Failure("Uninstall failed: ${unwrapCauseMessage(it)}")
         }

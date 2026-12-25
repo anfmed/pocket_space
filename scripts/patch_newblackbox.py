@@ -421,18 +421,314 @@ def patch_call_long_method(
     return "".join(out), count
 
 
+JAVA_SAFE_FIELD_HELPERS = {
+    "pastSigningCertificates": (
+        "_psReadPastSigningCerts",
+        """
+    private static android.content.pm.Signature[] _psReadPastSigningCerts(Object details) {
+        if (details == null) {
+            return null;
+        }
+        try {
+            java.lang.reflect.Field f = details.getClass().getField("pastSigningCertificates");
+            Object val = f.get(details);
+            if (val instanceof android.content.pm.Signature[]) {
+                return (android.content.pm.Signature[]) val;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            java.lang.reflect.Field f = details.getClass().getDeclaredField("pastSigningCertificates");
+            f.setAccessible(true);
+            Object val = f.get(details);
+            if (val instanceof android.content.pm.Signature[]) {
+                return (android.content.pm.Signature[]) val;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            java.lang.reflect.Method m = details.getClass().getMethod("getPastSigningCertificates");
+            Object val = m.invoke(details);
+            if (val instanceof android.content.pm.Signature[]) {
+                return (android.content.pm.Signature[]) val;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            java.lang.reflect.Field f = details.getClass().getDeclaredField("mPastSigningCertificates");
+            f.setAccessible(true);
+            Object val = f.get(details);
+            if (val instanceof android.content.pm.Signature[]) {
+                return (android.content.pm.Signature[]) val;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+""",
+    ),
+    "baseCodePath": (
+        "_psReadBaseCodePath",
+        """
+    private static String _psReadBaseCodePath(Object pkg) {
+        if (pkg == null) {
+            return null;
+        }
+        try {
+            java.lang.reflect.Field f = pkg.getClass().getField("baseCodePath");
+            Object val = f.get(pkg);
+            if (val instanceof String) {
+                return (String) val;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            java.lang.reflect.Field f = pkg.getClass().getDeclaredField("baseCodePath");
+            f.setAccessible(true);
+            Object val = f.get(pkg);
+            if (val instanceof String) {
+                return (String) val;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            java.lang.reflect.Method m = pkg.getClass().getMethod("getBaseCodePath");
+            Object val = m.invoke(pkg);
+            if (val instanceof String) {
+                return (String) val;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+""",
+    ),
+}
+
+
+def find_top_level_class_open_brace(text: str) -> int:
+    """Return index of '{' opening the top-level Java class declaration, or -1."""
+    # Ignore comments/strings while scanning for top-level class declaration
+    i = 0
+    n = len(text)
+    brace_depth = 0
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == '"':
+                    break
+                i += 1
+        elif ch == "'":
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == "'":
+                    break
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            i = n if nl == -1 else nl
+            continue
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 1
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+        elif brace_depth == 0 and text.startswith("class", i):
+            before = text[i - 1] if i > 0 else " "
+            after = text[i + 5] if i + 5 < n else " "
+            if not (before.isalnum() or before == "_") and not (after.isalnum() or after == "_"):
+                brace_idx = text.find("{", i + 5)
+                return brace_idx
+        i += 1
+    return -1
+
+
+def mask_java_comments_and_strings(text: str) -> str:
+    """Return a same-length copy with comments and string/char literals replaced by spaces."""
+    chars = list(text)
+    i = 0
+    n = len(chars)
+    while i < n:
+        ch = chars[i]
+        if ch == '"':
+            chars[i] = " "
+            i += 1
+            while i < n:
+                if chars[i] == "\\":
+                    chars[i] = " "
+                    if i + 1 < n:
+                        chars[i + 1] = " "
+                    i += 2
+                    continue
+                end_quote = chars[i] == '"'
+                chars[i] = " "
+                i += 1
+                if end_quote:
+                    break
+            continue
+        if ch == "'":
+            chars[i] = " "
+            i += 1
+            while i < n:
+                if chars[i] == "\\":
+                    chars[i] = " "
+                    if i + 1 < n:
+                        chars[i + 1] = " "
+                    i += 2
+                    continue
+                end_quote = chars[i] == "'"
+                chars[i] = " "
+                i += 1
+                if end_quote:
+                    break
+            continue
+        if ch == "/" and i + 1 < n and chars[i + 1] == "/":
+            while i < n and chars[i] != "\n":
+                chars[i] = " "
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and chars[i + 1] == "*":
+            chars[i] = " "
+            chars[i + 1] = " "
+            i += 2
+            while i < n:
+                if chars[i] == "*" and i + 1 < n and chars[i + 1] == "/":
+                    chars[i] = " "
+                    chars[i + 1] = " "
+                    i += 2
+                    break
+                if chars[i] != "\n":
+                    chars[i] = " "
+                i += 1
+            continue
+        i += 1
+    return "".join(chars)
+
+
+def patch_java_hidden_field_reads(text: str, path: Path, field_name: str) -> Tuple[str, int]:
+    """Replace RHS reads of `<receiver>.<field_name>` with a safe reflection helper call."""
+    helper_name, helper_code = JAVA_SAFE_FIELD_HELPERS[field_name]
+    masked = mask_java_comments_and_strings(text)
+
+    # Match dotted receiver chain ending with .<field_name>
+    pattern = re.compile(
+        rf"\b([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\.{re.escape(field_name)}\b"
+    )
+    replacements: List[Tuple[int, int, str]] = []
+    for m in pattern.finditer(masked):
+        receiver = m.group(1)
+        if receiver in {"this", "super"}:
+            continue
+        # Skip package/import statements or already-wrapped helper calls
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        line_prefix = masked[line_start : m.start()].lstrip()
+        if line_prefix.startswith(("import ", "package ")):
+            continue
+        if f"{helper_name}(" in text[max(0, m.start() - len(helper_name) - 4) : m.start()]:
+            continue
+        # Skip if LHS of assignment (=, +=, etc.) or increment/decrement (++, --)
+        after_match = masked[m.end() : m.end() + 8].lstrip()
+        if after_match.startswith(("++", "--")):
+            continue
+        if re.match(r"^(?:[+\-*/%&|^]|<<|>>|>>>)?=(?!=)", after_match):
+            continue
+        # Skip if preceded by ++/-- or a dot/identifier
+        if m.start() > 0 and (text[m.start() - 1] == "." or text[m.start() - 1].isalnum()):
+            continue
+        if line_prefix.endswith(("++", "--")):
+            continue
+        # Skip if this is inside our own injected helper method
+        if f"private static" in text[max(0, m.start() - 600) : m.start()] and helper_name in text[max(0, m.start() - 600) : m.start()]:
+            continue
+
+        orig_receiver = text[m.start(1) : m.end(1)]
+        replacements.append((m.start(), m.end(), f"{helper_name}({orig_receiver})"))
+
+    if not replacements:
+        return text, 0
+
+    out = []
+    pos = 0
+    for start, end, repl in replacements:
+        out.append(text[pos:start])
+        out.append(repl)
+        pos = end
+    out.append(text[pos:])
+    updated = "".join(out)
+
+    # Inject helper method into the top-level class body if not already present
+    if f"{helper_name}(" not in text:
+        brace_idx = find_top_level_class_open_brace(updated)
+        if brace_idx == -1:
+            print(f"WARNING: Could not find top-level class body in {path} for {helper_name}; skipping file.")
+            return text, 0
+        updated = updated[: brace_idx + 1] + helper_code + updated[brace_idx + 1 :]
+
+    print(f"PATCHED {len(replacements)} hidden field read(s) of '.{field_name}' in {path}")
+    return updated, len(replacements)
+
+
+def patch_java_hidden_fields(engine_dir: Path) -> int:
+    """Safely patch direct hidden field reads in Bcore Java sources (Android 13+ compatible)."""
+    java_root = engine_dir / "Bcore/src/main/java"
+    if not java_root.exists():
+        print(f"NOTICE: Java directory not found at {java_root}")
+        return 0
+
+    java_files = sorted(java_root.rglob("*.java"))
+    total = 0
+    for p in java_files:
+        orig = p.read_text(encoding="utf-8", errors="ignore")
+        if "pastSigningCertificates" not in orig and "baseCodePath" not in orig:
+            continue
+
+        for field_name in ("pastSigningCertificates", "baseCodePath"):
+            if field_name in orig:
+                print_context(p, orig, field_name, radius=14)
+
+        updated = orig
+        file_patches = 0
+        for field_name in ("pastSigningCertificates", "baseCodePath"):
+            # Patch pastSigningCertificates everywhere in Bcore Java;
+            # patch baseCodePath specifically in BPackage.java (where PackageParser.Package is read)
+            if field_name == "baseCodePath" and p.name != "BPackage.java":
+                continue
+            if field_name in updated:
+                updated, count = patch_java_hidden_field_reads(updated, p, field_name)
+                file_patches += count
+
+        if file_patches > 0 and updated != orig:
+            p.write_text(updated, encoding="utf-8")
+            total += file_patches
+
+    print(f"=== NewBlackbox Java hidden-field patch summary: {total} replacement(s) applied ===")
+    return total
+
+
 def log_diagnostic_sources(engine_dir: Path) -> None:
-    """Print key BlackBoxCore/NativeCore snippets for CI visibility."""
+    """Print key BlackBoxCore/NativeCore/BPackageManagerService snippets for CI visibility."""
     java_candidates = [
-        engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/BlackBoxCore.java",
-        engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/core/NativeCore.java",
+        (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/BlackBoxCore.java", ["ensureProperInitialization", "Reflection.unseal"]),
+        (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/core/NativeCore.java", ["disableHiddenApi"]),
+        (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/core/system/pm/BPackageManagerService.java", ["installPackageAsUserLocked", "install finish:"]),
     ]
-    for p in java_candidates:
+    for p, needles in java_candidates:
         if not p.exists():
             continue
         text = p.read_text(encoding="utf-8", errors="ignore")
-        if "ensureProperInitialization" in text:
-            print_context(p, text, "ensureProperInitialization", radius=16)
+        for needle in needles:
+            if needle in text:
+                print_context(p, text, needle, radius=16)
 
 
 def patch_file_c_style_notice(text: str, path: Path) -> None:
@@ -447,6 +743,7 @@ def main() -> int:
         return 1
 
     log_diagnostic_sources(engine_dir)
+    patch_java_hidden_fields(engine_dir)
 
     cpp_root = engine_dir / "Bcore/src/main/cpp"
     if not cpp_root.exists():

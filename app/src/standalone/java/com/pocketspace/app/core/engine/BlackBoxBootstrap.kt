@@ -12,6 +12,14 @@ object BlackBoxBootstrap {
         private set
 
     @Volatile
+    var hiddenApiBypassed: Boolean = false
+        private set
+
+    @Volatile
+    var hiddenApiError: String? = null
+        private set
+
+    @Volatile
     var lastError: String? = null
         private set
 

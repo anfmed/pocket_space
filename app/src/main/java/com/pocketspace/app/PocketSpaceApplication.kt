@@ -79,6 +79,10 @@ class PocketSpaceApplication : Application() {
         appendLine("Android: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
         appendLine("ABIs: ${Build.SUPPORTED_ABIS.joinToString()}")
         appendLine("Bcore AAR bundled: ${BlackBoxVirtualEngine.isEngineAvailable}")
+        appendLine("HiddenAPI bypassed: ${BlackBoxVirtualEngine.isHiddenApiBypassed}")
+        BlackBoxVirtualEngine.hiddenApiError?.let {
+            appendLine("HiddenAPI error: $it")
+        }
 
         val exitInfo = readHistoricalExitReasons(base)
         if (!exitInfo.isNullOrBlank()) {

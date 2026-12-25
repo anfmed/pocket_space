@@ -333,7 +333,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val installResult = withContext(Dispatchers.IO) {
                     BlackBoxVirtualEngine.ensureSpaceUser(space.userId)
-                    BlackBoxVirtualEngine.installApkFile(file, space.userId)
+                    BlackBoxVirtualEngine.installApkFile(file, space.userId, getApplication())
                 }
                 when (installResult) {
                     is EngineResult.Success -> outcomes.add("${asset.label}: installed")
@@ -412,7 +412,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
             }
             val installResult = withContext(Dispatchers.IO) {
                 BlackBoxVirtualEngine.ensureSpaceUser(space.userId)
-                BlackBoxVirtualEngine.installApkFile(apkFile, space.userId)
+                BlackBoxVirtualEngine.installApkFile(apkFile, space.userId, getApplication())
             }
 
             _uiState.update {
@@ -480,7 +480,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
             val installResult = if (apkPath != null) {
                 withContext(Dispatchers.IO) {
                     BlackBoxVirtualEngine.ensureSpaceUser(space.userId)
-                    BlackBoxVirtualEngine.installApkFile(File(apkPath), space.userId)
+                    BlackBoxVirtualEngine.installApkFile(File(apkPath), space.userId, getApplication())
                 }
             } else {
                 EngineResult.Failure("APK copy path missing")
@@ -508,7 +508,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(busyTaskLabel = "Installing ${entry.name}...", downloadProgress = null) }
             val installResult = withContext(Dispatchers.IO) {
                 BlackBoxVirtualEngine.ensureSpaceUser(space.userId)
-                BlackBoxVirtualEngine.installApkFile(File(entry.absolutePath), space.userId)
+                BlackBoxVirtualEngine.installApkFile(File(entry.absolutePath), space.userId, getApplication())
             }
             _uiState.update {
                 it.copy(
