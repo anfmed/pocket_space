@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+"""Patch ALEX5402/NewBlackbox native JNI code for Android 13+ ART compatibility.
+
+Fixes the SIGABRT CheckJNI crash inside NativeCore.init(int) where Bcore calls
+Field.getArtField()J without checking/clearing the resulting NoSuchMethodError
+on Android 13+ ART. Also applies the same safe exception handling and field
+fallback for Method/Executable.getArtMethod()J if present.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+
+CPP_EXTS = {".cpp", ".cc", ".cxx"}
+HEADER_EXTS = {".h", ".hpp", ".hh"}
+ALL_EXTS = CPP_EXTS | HEADER_EXTS | {".c"}
+
+# Map missing reflection methods to ordered (field_name, field_sig, getter) fallbacks.
+TARGET_METHODS = {
+    "getArtField": [
+        ("artField", "J", "GetLongField", "jlong"),
+        ("artField", "I", "GetIntField", "jint"),
+    ],
+    "getArtMethod": [
+        ("artMethod", "J", "GetLongField", "jlong"),
+        ("artMethod", "I", "GetIntField", "jint"),
+    ],
+}
+
+GENERIC_VAR_NAMES = {
+    "mid",
+    "m",
+    "id",
+    "method",
+    "methodId",
+    "method_id",
+    "jmid",
+    "fid",
+    "fn",
+}
+
+
+def find_matching_paren(text: str, open_idx: int) -> int:
+    """Return index of matching ')' for text[open_idx] == '(', or -1."""
+    depth = 0
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == '"':
+                    break
+                i += 1
+        elif ch == "'":
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == "'":
+                    break
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            i = n if nl == -1 else nl
+            continue
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 1
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def split_top_level_args(arg_str: str) -> List[str]:
+    """Split C/C++ argument string on top-level commas."""
+    args: List[str] = []
+    start = 0
+    depth_paren = 0
+    depth_angle = 0
+    depth_bracket = 0
+    depth_brace = 0
+    i = 0
+    n = len(arg_str)
+    while i < n:
+        ch = arg_str[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text_at(arg_str, i) == "\\":
+                    i += 2
+                    continue
+                if arg_str[i] == '"':
+                    break
+                i += 1
+        elif ch == "'":
+            i += 1
+            while i < n:
+                if text_at(arg_str, i) == "\\":
+                    i += 2
+                    continue
+                if arg_str[i] == "'":
+                    break
+                i += 1
+        elif ch == "/" and i + 1 < n and arg_str[i + 1] == "/":
+            nl = arg_str.find("\n", i + 2)
+            i = n if nl == -1 else nl
+            continue
+        elif ch == "/" and i + 1 < n and arg_str[i + 1] == "*":
+            end = arg_str.find("*/", i + 2)
+            i = n if end == -1 else end + 1
+        elif ch == "(":
+            depth_paren += 1
+        elif ch == ")":
+            depth_paren = max(0, depth_paren - 1)
+        elif ch == "[":
+            depth_bracket += 1
+        elif ch == "]":
+            depth_bracket = max(0, depth_bracket - 1)
+        elif ch == "{":
+            depth_brace += 1
+        elif ch == "}":
+            depth_brace = max(0, depth_brace - 1)
+        elif ch == "<":
+            # Only treat '<' as template open when not likely a shift/compare inside parens
+            depth_angle += 1
+        elif ch == ">":
+            if i > 0 and arg_str[i - 1] != "-":
+                depth_angle = max(0, depth_angle - 1)
+        elif ch == "," and depth_paren == 0 and depth_bracket == 0 and depth_brace == 0:
+            args.append(arg_str[start:i].strip())
+            start = i + 1
+        i += 1
+    tail = arg_str[start:].strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def text_at(s: str, i: int) -> str:
+    return s[i] if i < len(s) else ""
+
+
+def is_in_comment_or_string(text: str, pos: int) -> bool:
+    """Quick scan from line start to skip single-line // comments."""
+    line_start = text.rfind("\n", 0, pos) + 1
+    prefix = text[line_start:pos]
+    return "//" in prefix
+
+
+def normalize_expr(expr: str) -> str:
+    return re.sub(r"\s+", "", expr.strip())
+
+
+def build_safe_get_method_id(env_expr: str, cls_expr: str, name_lit: str, sig_lit: str) -> str:
+    return (
+        f"[&]() -> jmethodID {{ "
+        f"jmethodID _ps_mid = {env_expr}->GetMethodID({cls_expr}, {name_lit}, {sig_lit}); "
+        f"if ({env_expr}->ExceptionCheck()) {{ {env_expr}->ExceptionClear(); _ps_mid = nullptr; }} "
+        f"return _ps_mid; }}()"
+    )
+
+
+def build_safe_call_long_method(
+    env_expr: str,
+    obj_expr: str,
+    mid_expr: str,
+    method_name: str,
+) -> str:
+    fallbacks = TARGET_METHODS[method_name]
+    fb_lines: List[str] = []
+    for idx, (field_name, field_sig, getter, jtype) in enumerate(fallbacks):
+        fid_var = f"_ps_fid_{idx}"
+        val_var = f"_ps_fval_{idx}"
+        fb_lines.append(
+            f'jfieldID {fid_var} = {env_expr}->GetFieldID(_ps_cls, "{field_name}", "{field_sig}"); '
+            f"if ({env_expr}->ExceptionCheck()) {{ {env_expr}->ExceptionClear(); {fid_var} = nullptr; }} "
+            f"if ({fid_var} != nullptr) {{ "
+            f"{jtype} {val_var} = {env_expr}->{getter}(_ps_obj, {fid_var}); "
+            f"{env_expr}->DeleteLocalRef(_ps_cls); "
+            f"if (!{env_expr}->ExceptionCheck()) return static_cast<jlong>({val_var}); "
+            f"{env_expr}->ExceptionClear(); "
+            f"return 0; }}"
+        )
+    fallback_block = " ".join(fb_lines)
+    return (
+        f"[&]() -> jlong {{ "
+        f"jobject _ps_obj = ({obj_expr}); "
+        f"jmethodID _ps_mid = ({mid_expr}); "
+        f"if (_ps_mid != nullptr && _ps_obj != nullptr) {{ "
+        f"jlong _ps_val = {env_expr}->CallLongMethod(_ps_obj, _ps_mid); "
+        f"if (!{env_expr}->ExceptionCheck()) return _ps_val; "
+        f"{env_expr}->ExceptionClear(); }} "
+        f"if (_ps_obj != nullptr) {{ "
+        f"jclass _ps_cls = {env_expr}->GetObjectClass(_ps_obj); "
+        f"if ({env_expr}->ExceptionCheck()) {{ {env_expr}->ExceptionClear(); _ps_cls = nullptr; }} "
+        f"if (_ps_cls != nullptr) {{ "
+        f"{fallback_block} "
+        f"{env_expr}->DeleteLocalRef(_ps_cls); }} }} "
+        f"return 0; }}()"
+    )
+
+
+def extract_assigned_lhs(text: str, expr_start: int) -> Optional[str]:
+    """Extract LHS identifier/member expression if `... = GetMethodID(...)` precedes expr_start."""
+    prefix = text[max(0, expr_start - 160) : expr_start]
+    m = re.search(r"([A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*)\s*=\s*$", prefix)
+    if not m:
+        return None
+    lhs = m.group(1).strip()
+    if lhs in {"return", "if", "else", "while", "for"}:
+        return None
+    return lhs
+
+
+def print_context(path: Path, text: str, needle: str, radius: int = 18) -> None:
+    lines = text.splitlines()
+    hits = [i for i, line in enumerate(lines) if needle in line]
+    if not hits:
+        return
+    print(f"--- Context for '{needle}' in {path} ---")
+    shown = set()
+    for idx in hits:
+        start = max(0, idx - radius)
+        end = min(len(lines), idx + radius + 1)
+        if any(i in shown for i in range(start, end)):
+            start = max(start, max(shown) + 1)
+        if start >= end:
+            continue
+        for ln in range(start, end):
+            shown.add(ln)
+            marker = ">>>" if ln == idx else "   "
+            print(f"{marker} {ln + 1:4d}: {lines[ln]}")
+        print("    ...")
+
+
+def find_target_method_from_expr(expr: str) -> Optional[str]:
+    lowered = expr.lower()
+    if "getartfield" in lowered or "get_art_field" in lowered:
+        return "getArtField"
+    if "getartmethod" in lowered or "get_art_method" in lowered:
+        return "getArtMethod"
+    return None
+
+
+def scan_for_vars(files: List[Path]) -> Tuple[dict, dict]:
+    """Pass 1: find variables/members assigned from GetMethodID(..., 'getArtField'/'getArtMethod', '()J')."""
+    global_vars: dict = {}
+    file_vars: dict = {}
+
+    pattern = re.compile(r"\b([A-Za-z_]\w*)\s*->\s*GetMethodID\s*\(")
+    for path in files:
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for m in pattern.finditer(text):
+            if is_in_comment_or_string(text, m.start()):
+                continue
+            open_idx = m.end() - 1
+            close_idx = find_matching_paren(text, open_idx)
+            if close_idx == -1:
+                continue
+            args = split_top_level_args(text[open_idx + 1 : close_idx])
+            if len(args) != 3:
+                continue
+            name_clean = args[1].strip().strip('"')
+            if name_clean not in TARGET_METHODS:
+                continue
+            lhs = extract_assigned_lhs(text, m.start())
+            if not lhs:
+                continue
+            norm = normalize_expr(lhs)
+            file_vars.setdefault(str(path), {})[norm] = name_clean
+            if norm not in GENERIC_VAR_NAMES and ("." in norm or "->" in norm or "art" in norm.lower()):
+                global_vars[norm] = name_clean
+    return global_vars, file_vars
+
+
+def patch_nested_call_long_with_get_method_id(text: str, path: Path) -> Tuple[str, int]:
+    """Patch env->CallLongMethod(obj, env->GetMethodID(cls, 'getArtField', '()J'))."""
+    pattern = re.compile(r"\b([A-Za-z_]\w*)\s*->\s*CallLongMethod\s*\(")
+    out = []
+    pos = 0
+    count = 0
+    for m in pattern.finditer(text):
+        if m.start() < pos:
+            continue
+        if is_in_comment_or_string(text, m.start()):
+            continue
+        open_idx = m.end() - 1
+        close_idx = find_matching_paren(text, open_idx)
+        if close_idx == -1:
+            continue
+        # Skip already patched snippets
+        if "_ps_mid" in text[open_idx : close_idx]:
+            continue
+        args = split_top_level_args(text[open_idx + 1 : close_idx])
+        if len(args) != 2:
+            continue
+        nested = re.match(
+            r"^\s*([A-Za-z_]\w*)\s*->\s*GetMethodID\s*\((.*)\)\s*$",
+            args[1],
+            re.DOTALL,
+        )
+        if not nested:
+            continue
+        g_args = split_top_level_args(nested.group(2))
+        if len(g_args) != 3:
+            continue
+        name_clean = g_args[1].strip().strip('"')
+        sig_clean = g_args[2].strip().strip('"')
+        if name_clean not in TARGET_METHODS or sig_clean != "()J":
+            continue
+
+        env_expr = m.group(1)
+        safe_mid = build_safe_get_method_id(nested.group(1), g_args[0], g_args[1], g_args[2])
+        replacement = build_safe_call_long_method(env_expr, args[0], safe_mid, name_clean)
+        out.append(text[pos : m.start()])
+        out.append(replacement)
+        pos = close_idx + 1
+        count += 1
+        print(f"PATCHED nested CallLongMethod({name_clean}) in {path}")
+    out.append(text[pos:])
+    return "".join(out), count
+
+
+def patch_standalone_get_method_id(text: str, path: Path) -> Tuple[str, int]:
+    """Patch env->GetMethodID(cls, 'getArtField', '()J') so pending exception is cleared."""
+    pattern = re.compile(r"\b([A-Za-z_]\w*)\s*->\s*GetMethodID\s*\(")
+    out = []
+    pos = 0
+    count = 0
+    for m in pattern.finditer(text):
+        if m.start() < pos:
+            continue
+        if is_in_comment_or_string(text, m.start()):
+            continue
+        # Skip if already inside our lambda wrapper
+        lookback = text[max(0, m.start() - 48) : m.start()]
+        if "jmethodID _ps_mid =" in lookback:
+            continue
+        open_idx = m.end() - 1
+        close_idx = find_matching_paren(text, open_idx)
+        if close_idx == -1:
+            continue
+        args = split_top_level_args(text[open_idx + 1 : close_idx])
+        if len(args) != 3:
+            continue
+        name_clean = args[1].strip().strip('"')
+        if name_clean not in TARGET_METHODS:
+            continue
+        env_expr = m.group(1)
+        replacement = build_safe_get_method_id(env_expr, args[0], args[1], args[2])
+        out.append(text[pos : m.start()])
+        out.append(replacement)
+        pos = close_idx + 1
+        count += 1
+        print(f"PATCHED GetMethodID({name_clean}) in {path}")
+    out.append(text[pos:])
+    return "".join(out), count
+
+
+def patch_call_long_method(
+    text: str,
+    path: Path,
+    local_vars: dict,
+    global_vars: dict,
+) -> Tuple[str, int]:
+    """Patch env->CallLongMethod(obj, mid) when mid holds getArtField or getArtMethod."""
+    pattern = re.compile(r"\b([A-Za-z_]\w*)\s*->\s*CallLongMethod\s*\(")
+    out = []
+    pos = 0
+    count = 0
+    for m in pattern.finditer(text):
+        if m.start() < pos:
+            continue
+        if is_in_comment_or_string(text, m.start()):
+            continue
+        lookback = text[max(0, m.start() - 48) : m.start()]
+        if "jlong _ps_val =" in lookback:
+            continue
+        open_idx = m.end() - 1
+        close_idx = find_matching_paren(text, open_idx)
+        if close_idx == -1:
+            continue
+        args = split_top_level_args(text[open_idx + 1 : close_idx])
+        if len(args) != 2:
+            continue
+        mid_norm = normalize_expr(args[1])
+        method_name = (
+            local_vars.get(mid_norm)
+            or global_vars.get(mid_norm)
+            or find_target_method_from_expr(args[1])
+        )
+        if not method_name:
+            continue
+        env_expr = m.group(1)
+        replacement = build_safe_call_long_method(env_expr, args[0], args[1], method_name)
+        out.append(text[pos : m.start()])
+        out.append(replacement)
+        pos = close_idx + 1
+        count += 1
+        print(f"PATCHED CallLongMethod({args[1].strip()} -> {method_name}) in {path}")
+    out.append(text[pos:])
+    return "".join(out), count
+
+
+def log_diagnostic_sources(engine_dir: Path) -> None:
+    """Print key BlackBoxCore/NativeCore snippets for CI visibility."""
+    java_candidates = [
+        engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/BlackBoxCore.java",
+        engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/core/NativeCore.java",
+    ]
+    for p in java_candidates:
+        if not p.exists():
+            continue
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        if "ensureProperInitialization" in text:
+            print_context(p, text, "ensureProperInitialization", radius=16)
+
+
+def patch_file_c_style_notice(text: str, path: Path) -> None:
+    if path.suffix.lower() == ".c" and any(k in text for k in TARGET_METHODS):
+        print(f"WARNING: Found target method in plain C file {path}; please inspect context above.")
+
+
+def main() -> int:
+    engine_dir = Path(sys.argv[1] if len(sys.argv) > 1 else "engine/NewBlackbox")
+    if not engine_dir.exists():
+        print(f"Engine directory not found: {engine_dir}", file=sys.stderr)
+        return 1
+
+    log_diagnostic_sources(engine_dir)
+
+    cpp_root = engine_dir / "Bcore/src/main/cpp"
+    if not cpp_root.exists():
+        print(f"NOTICE: C++ directory not found at {cpp_root}")
+        return 0
+
+    files = sorted(
+        p for p in cpp_root.rglob("*") if p.is_file() and p.suffix.lower() in ALL_EXTS
+    )
+    print(f"Scanning {len(files)} native source files under {cpp_root} ...")
+
+    # Print context for every occurrence of target methods and NativeCore init
+    for p in files:
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        for key in TARGET_METHODS:
+            if key in text:
+                print_context(p, text, key, radius=20)
+        if "NativeCore" in text and "init" in text and ("JniHook" in text or "InitJniHook" in text):
+            print_context(p, text, "InitJniHook", radius=15)
+
+    global_vars, file_vars = scan_for_vars(files)
+    if global_vars or file_vars:
+        print(f"Detected target jmethodID variables: global={global_vars}, local_files={list(file_vars.keys())}")
+
+    total_patches = 0
+    for p in files:
+        if p.suffix.lower() not in CPP_EXTS and p.suffix.lower() not in HEADER_EXTS:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            patch_file_c_style_notice(text, p)
+            continue
+
+        orig = p.read_text(encoding="utf-8", errors="ignore")
+        local_map = file_vars.get(str(p), {})
+
+        has_candidate = (
+            any(k in orig for k in TARGET_METHODS)
+            or any(k in orig for k in local_map)
+            or any(k in orig for k in global_vars)
+            or "get_art_field" in orig.lower()
+            or "get_art_method" in orig.lower()
+        )
+        if not has_candidate:
+            continue
+
+        updated = orig
+        updated, c1 = patch_nested_call_long_with_get_method_id(updated, p)
+        updated, c2 = patch_standalone_get_method_id(updated, p)
+        updated, c3 = patch_call_long_method(updated, p, local_map, global_vars)
+        file_patches = c1 + c2 + c3
+
+        if file_patches > 0 and updated != orig:
+            p.write_text(updated, encoding="utf-8")
+            total_patches += file_patches
+
+    print(f"=== NewBlackbox JNI patch summary: {total_patches} replacement(s) applied ===")
+    if total_patches == 0:
+        print("WARNING: No getArtField/getArtMethod JNI call sites were patched! Check logs above.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

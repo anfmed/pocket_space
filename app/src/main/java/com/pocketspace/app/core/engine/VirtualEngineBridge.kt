@@ -1,0 +1,481 @@
+package com.pocketspace.app.core.engine
+
+import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.graphics.drawable.Drawable
+import android.os.Build
+import com.pocketspace.app.model.AppCategory
+import com.pocketspace.app.model.AppSource
+import com.pocketspace.app.model.HostAppInfo
+import com.pocketspace.app.model.InstalledApp
+import java.io.File
+
+sealed class EngineResult {
+    data class Success(val message: String, val packageName: String? = null) : EngineResult()
+    data class Unavailable(val message: String) : EngineResult()
+    data class Failure(val message: String) : EngineResult()
+}
+
+/**
+ * Real BlackBoxCore (ALEX5402/NewBlackbox) virtual engine adapter.
+ * Every query, clone, APK install, uninstall, and launch executes directly against
+ * the live native BlackBoxCore instance — zero fake entries or fallback stubs.
+ */
+object BlackBoxVirtualEngine {
+    private const val CORE_CLASS = "top.niunaijun.blackbox.BlackBoxCore"
+
+    @Volatile
+    private var attached = false
+
+    val isEngineAvailable: Boolean by lazy {
+        runCatching {
+            Class.forName(CORE_CLASS)
+            true
+        }.getOrDefault(false)
+    }
+
+    val isEngineActive: Boolean
+        get() = BlackBoxBootstrap.attached
+
+    val initError: String?
+        get() = BlackBoxBootstrap.lastError
+
+    private fun unavailableMessage(prefix: String): String {
+        return if (isEngineAvailable && !BlackBoxBootstrap.attached) {
+            "$prefix BlackBox Bcore IS bundled in this APK, but Safe Mode paused it after a startup crash."
+        } else {
+            "$prefix BlackBox Bcore AAR is not bundled in this APK."
+        }
+    }
+
+    private fun coreInstance(): Any? {
+        if (!BlackBoxBootstrap.attached) return null
+        return runCatching {
+            Class.forName(CORE_CLASS).getMethod("get").invoke(null)
+        }.getOrNull()
+    }
+
+    fun doAttachBaseContext(base: Context) {
+        BlackBoxBootstrap.doAttachBaseContext(base)
+        attached = BlackBoxBootstrap.attached
+    }
+
+    fun doCreate() {
+        BlackBoxBootstrap.doCreate()
+    }
+
+    fun ensureSpaceUser(userId: Int) {
+        val core = coreInstance() ?: return
+        runCatching {
+            core.javaClass.getMethod("createUser", Int::class.javaPrimitiveType)
+                .invoke(core, userId)
+        }
+    }
+
+    fun deleteSpaceUser(userId: Int) {
+        if (userId <= 0) return
+        val core = coreInstance() ?: return
+        runCatching {
+            core.javaClass.getMethod("deleteUser", Int::class.javaPrimitiveType)
+                .invoke(core, userId)
+        }
+    }
+
+    fun isGmsInstalled(userId: Int): Boolean {
+        val core = coreInstance() ?: return false
+        return runCatching {
+            core.javaClass.getMethod("isInstallGms", Int::class.javaPrimitiveType)
+                .invoke(core, userId) as? Boolean ?: false
+        }.getOrDefault(false)
+    }
+
+    fun installGms(userId: Int): EngineResult {
+        val core = coreInstance()
+            ?: return EngineResult.Unavailable(unavailableMessage("Cannot install GMS."))
+        return runCatching {
+            val result = core.javaClass.getMethod("installGms", Int::class.javaPrimitiveType)
+                .invoke(core, userId)
+            if (extractSuccess(result)) {
+                EngineResult.Success("Host Google Play / GMS installed inside Space #$userId")
+            } else {
+                val reason = extractErrorMessage(result)
+                EngineResult.Failure("Host GMS install failed: $reason")
+            }
+        }.getOrElse {
+            EngineResult.Failure("Host GMS install error: ${unwrapCauseMessage(it)}")
+        }
+    }
+
+    fun uninstallGms(userId: Int): EngineResult {
+        val core = coreInstance()
+            ?: return EngineResult.Unavailable(unavailableMessage("Cannot remove GMS."))
+        return runCatching {
+            core.javaClass.getMethod("uninstallGms", Int::class.javaPrimitiveType)
+                .invoke(core, userId)
+            EngineResult.Success("Removed GMS from Space #$userId")
+        }.getOrElse {
+            EngineResult.Failure("Failed to remove GMS: ${unwrapCauseMessage(it)}")
+        }
+    }
+
+    /**
+     * Queries the ACTUAL apps installed inside BlackBox for [userId].
+     * This is the single source of truth for what appears on the space launcher.
+     */
+    fun listInstalledApps(context: Context, userId: Int): List<InstalledApp> {
+        val core = coreInstance() ?: return emptyList()
+        val pm = context.packageManager
+
+        val rawAppInfos: List<ApplicationInfo> = runCatching {
+            @Suppress("UNCHECKED_CAST")
+            val fromApps = core.javaClass.getMethod(
+                "getInstalledApplications",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            ).invoke(core, 0, userId) as? List<ApplicationInfo>
+            if (!fromApps.isNullOrEmpty()) return@runCatching fromApps
+
+            @Suppress("UNCHECKED_CAST")
+            val fromPkgs = core.javaClass.getMethod(
+                "getInstalledPackages",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            ).invoke(core, 0, userId) as? List<android.content.pm.PackageInfo>
+            fromPkgs?.mapNotNull { it.applicationInfo } ?: emptyList()
+        }.getOrDefault(emptyList())
+
+        val seen = mutableSetOf<String>()
+        val result = mutableListOf<InstalledApp>()
+
+        for (info in rawAppInfos) {
+            val pkg = info.packageName ?: continue
+            if (!seen.add(pkg)) continue
+
+            val label = resolveLabel(pm, info, pkg)
+            val version = resolveVersion(pm, info, pkg)
+            val apkFile = info.sourceDir?.let { File(it) }?.takeIf { it.exists() }
+            val sizeMb = apkFile?.let { (it.length() / (1024L * 1024L)).toInt().coerceAtLeast(1) } ?: 0
+            val hostHasPkg = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(pkg, 0)
+                }
+                true
+            }.getOrDefault(false)
+
+            val source = when {
+                pkg == "com.android.vending" || pkg == "com.google.android.gms" -> AppSource.PLAY_STORE
+                hostHasPkg -> AppSource.HOST_CLONE
+                else -> AppSource.SIDELOAD_APK
+            }
+
+            result.add(
+                InstalledApp(
+                    appId = "bb-$userId-$pkg",
+                    packageId = pkg,
+                    name = label,
+                    developer = when (pkg) {
+                        "com.google.android.gms" -> "microG / Google Services"
+                        "com.android.vending" -> "Store / Companion"
+                        "com.aurora.store" -> "Aurora OSS"
+                        else -> if (hostHasPkg) "Cloned from phone" else "Installed APK"
+                    },
+                    category = AppCategory.UTILITIES,
+                    version = version,
+                    sizeMb = sizeMb,
+                    dataMb = 0,
+                    cacheMb = 0,
+                    source = source,
+                    accentHex = 0xFF057A55,
+                    apkPath = apkFile?.absolutePath
+                )
+            )
+        }
+
+        return result.sortedBy { it.name.lowercase() }
+    }
+
+    /**
+     * Resolves a real Android launcher icon drawable for a virtual or host package.
+     */
+    fun loadAppIcon(
+        context: Context,
+        packageName: String,
+        apkPath: String? = null
+    ): Drawable? {
+        val pm = context.packageManager
+        // 1. Try host PackageManager (instant for cloned apps)
+        runCatching {
+            return pm.getApplicationIcon(packageName)
+        }
+        // 2. Try APK archive path (works for sideloaded / microG / Aurora APKs)
+        if (!apkPath.isNullOrBlank()) {
+            runCatching {
+                val file = File(apkPath)
+                if (file.exists()) {
+                    val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        pm.getPackageArchiveInfo(apkPath, PackageManager.PackageInfoFlags.of(0))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getPackageArchiveInfo(apkPath, 0)
+                    }
+                    val appInfo = info?.applicationInfo
+                    if (appInfo != null) {
+                        appInfo.sourceDir = apkPath
+                        appInfo.publicSourceDir = apkPath
+                        return pm.getApplicationIcon(appInfo)
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    fun isInstalled(packageName: String, userId: Int): Boolean {
+        val core = coreInstance() ?: return false
+        return runCatching {
+            core.javaClass.getMethod(
+                "isInstalled",
+                String::class.java,
+                Int::class.javaPrimitiveType
+            ).invoke(core, packageName, userId) as? Boolean ?: false
+        }.getOrDefault(false)
+    }
+
+    fun cloneHostPackage(packageName: String, userId: Int): EngineResult {
+        val core = coreInstance()
+            ?: return EngineResult.Unavailable(unavailableMessage("Cannot clone app."))
+        return runCatching {
+            val method = core.javaClass.getMethod(
+                "installPackageAsUser",
+                String::class.java,
+                Int::class.javaPrimitiveType
+            )
+            val result = method.invoke(core, packageName, userId)
+            if (extractSuccess(result)) {
+                EngineResult.Success(
+                    message = "Cloned into Space #$userId",
+                    packageName = extractPackageName(result) ?: packageName
+                )
+            } else {
+                EngineResult.Failure("Clone failed: ${extractErrorMessage(result)}")
+            }
+        }.getOrElse {
+            EngineResult.Failure("Clone error: ${unwrapCauseMessage(it)}")
+        }
+    }
+
+    fun installApkFile(apkFile: File, userId: Int): EngineResult {
+        val core = coreInstance()
+            ?: return EngineResult.Unavailable(unavailableMessage("Cannot install APK."))
+        return runCatching {
+            val method = core.javaClass.getMethod(
+                "installPackageAsUser",
+                File::class.java,
+                Int::class.javaPrimitiveType
+            )
+            val result = method.invoke(core, apkFile, userId)
+            if (extractSuccess(result)) {
+                EngineResult.Success(
+                    message = "Installed ${apkFile.name} into Space #$userId",
+                    packageName = extractPackageName(result)
+                )
+            } else {
+                EngineResult.Failure("Install failed: ${extractErrorMessage(result)}")
+            }
+        }.getOrElse {
+            EngineResult.Failure("APK install error: ${unwrapCauseMessage(it)}")
+        }
+    }
+
+    fun uninstallPackage(packageName: String, userId: Int): EngineResult {
+        val core = coreInstance()
+            ?: return EngineResult.Unavailable(unavailableMessage("Cannot uninstall app."))
+        return runCatching {
+            core.javaClass.getMethod(
+                "uninstallPackageAsUser",
+                String::class.java,
+                Int::class.javaPrimitiveType
+            ).invoke(core, packageName, userId)
+            EngineResult.Success("Uninstalled from Space #$userId")
+        }.getOrElse {
+            EngineResult.Failure("Uninstall failed: ${unwrapCauseMessage(it)}")
+        }
+    }
+
+    fun launchApp(packageName: String, userId: Int): EngineResult {
+        val core = coreInstance()
+            ?: return EngineResult.Unavailable(unavailableMessage("Cannot launch isolated app."))
+        return runCatching {
+            val launched = core.javaClass.getMethod(
+                "launchApk",
+                String::class.java,
+                Int::class.javaPrimitiveType
+            ).invoke(core, packageName, userId) as? Boolean ?: false
+            if (launched) {
+                EngineResult.Success("Opening inside Space #$userId")
+            } else {
+                EngineResult.Failure("Could not launch $packageName inside Space #$userId (no launcher activity or not installed)")
+            }
+        }.getOrElse {
+            EngineResult.Failure("Launch error: ${unwrapCauseMessage(it)}")
+        }
+    }
+
+    /**
+     * Lists REAL user-installed apps on main Android with their real versions and APK sizes.
+     */
+    fun listHostUserApps(context: Context): List<HostAppInfo> {
+        val pm = context.packageManager
+        val selfPkg = context.packageName
+        val apps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getInstalledApplications(0)
+        }
+
+        return apps
+            .asSequence()
+            .filter { info ->
+                info.packageName != selfPkg &&
+                    ((info.flags and ApplicationInfo.FLAG_SYSTEM) == 0 ||
+                        info.packageName == "com.android.vending")
+            }
+            .map { info ->
+                val label = runCatching { pm.getApplicationLabel(info).toString() }
+                    .getOrDefault(info.packageName)
+                val version = runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        pm.getPackageInfo(
+                            info.packageName,
+                            PackageManager.PackageInfoFlags.of(0)
+                        ).versionName
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getPackageInfo(info.packageName, 0).versionName
+                    }
+                }.getOrNull() ?: "1.0"
+                val sizeMb = runCatching {
+                    val f = File(info.sourceDir)
+                    if (f.exists()) (f.length() / (1024L * 1024L)).toInt().coerceAtLeast(1) else 0
+                }.getOrDefault(0)
+                HostAppInfo(
+                    packageId = info.packageName,
+                    name = label,
+                    version = version,
+                    sizeMb = sizeMb
+                )
+            }
+            .sortedBy { it.name.lowercase() }
+            .toList()
+    }
+
+    private fun resolveLabel(pm: PackageManager, info: ApplicationInfo, pkg: String): String {
+        runCatching {
+            val l = info.loadLabel(pm).toString()
+            if (l.isNotBlank() && l != pkg) return l
+        }
+        runCatching {
+            val hostInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getApplicationInfo(pkg, 0)
+            }
+            val l = pm.getApplicationLabel(hostInfo).toString()
+            if (l.isNotBlank()) return l
+        }
+        return info.sourceDir?.let { path ->
+            runCatching {
+                val archive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageArchiveInfo(path, PackageManager.PackageInfoFlags.of(0))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageArchiveInfo(path, 0)
+                }
+                archive?.applicationInfo?.let { appInfo ->
+                    appInfo.sourceDir = path
+                    appInfo.publicSourceDir = path
+                    pm.getApplicationLabel(appInfo).toString()
+                }
+            }.getOrNull()
+        }?.takeIf { it.isNotBlank() } ?: pkg
+    }
+
+    private fun resolveVersion(pm: PackageManager, info: ApplicationInfo, pkg: String): String {
+        runCatching {
+            val pInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(pkg, 0)
+            }
+            pInfo.versionName?.let { if (it.isNotBlank()) return it }
+        }
+        info.sourceDir?.let { path ->
+            runCatching {
+                val archive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageArchiveInfo(path, PackageManager.PackageInfoFlags.of(0))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageArchiveInfo(path, 0)
+                }
+                archive?.versionName?.let { if (it.isNotBlank()) return it }
+            }
+        }
+        return ""
+    }
+
+    private fun extractSuccess(result: Any?): Boolean {
+        if (result == null) return false
+        if (result is Boolean) return result
+        return runCatching {
+            result.javaClass.getField("success").getBoolean(result)
+        }.getOrElse {
+            runCatching {
+                result.javaClass.getMethod("isSuccess").invoke(result) as? Boolean ?: false
+            }.getOrDefault(false)
+        }
+    }
+
+    private fun extractPackageName(result: Any?): String? {
+        if (result == null) return null
+        return runCatching {
+            result.javaClass.getField("packageName").get(result) as? String
+        }.getOrElse {
+            runCatching {
+                result.javaClass.getMethod("getPackageName").invoke(result) as? String
+            }.getOrNull()
+        }
+    }
+
+    private fun extractErrorMessage(result: Any?): String {
+        if (result == null) return "engine returned null"
+        runCatching {
+            val msg = result.javaClass.getField("msg").get(result) as? String
+            if (!msg.isNullOrBlank()) return msg
+        }
+        runCatching {
+            val msg = result.javaClass.getField("errorMessage").get(result) as? String
+            if (!msg.isNullOrBlank()) return msg
+        }
+        runCatching {
+            val msg = result.javaClass.getMethod("getErrorMessage").invoke(result) as? String
+            if (!msg.isNullOrBlank()) return msg
+        }
+        runCatching {
+            val msg = result.javaClass.getMethod("getMsg").invoke(result) as? String
+            if (!msg.isNullOrBlank()) return msg
+        }
+        return result.toString()
+    }
+
+    private fun unwrapCauseMessage(t: Throwable): String {
+        val cause = t.cause ?: t
+        return "${cause.javaClass.simpleName}: ${cause.message ?: "unknown error"}"
+    }
+}

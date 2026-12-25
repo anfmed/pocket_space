@@ -1,0 +1,115 @@
+name: Android CI & APK Build
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check-and-build-apk:
+    name: Build Bcore Engine, Lint, Test & Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Configure preinstalled Android SDK & install platforms
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          { yes || true; } | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-34" "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1"
+
+      - name: Fetch & Build NewBlackbox Bcore AAR
+        id: build_bcore
+        continue-on-error: true
+        run: |
+          chmod +x scripts/fetch_engine.sh
+          bash scripts/fetch_engine.sh
+          chmod +x scripts/patch_newblackbox.py
+          python3 scripts/patch_newblackbox.py engine/NewBlackbox
+          NDK_VER=$(grep -rhoE 'ndkVersion\s*=?\s*["'\''][0-9.]+["'\'']' engine/NewBlackbox/Bcore/build.gradle engine/NewBlackbox/build.gradle 2>/dev/null | head -n1 | grep -oE '[0-9.]+' || true)
+          if [ -z "$NDK_VER" ]; then
+            NDK_VER="27.2.12479018"
+          fi
+          echo "Installing NDK $NDK_VER ..."
+          sdkmanager --sdk_root="$ANDROID_SDK_ROOT" "ndk;$NDK_VER"
+          cd engine/NewBlackbox
+          chmod +x gradlew
+          ./gradlew :Bcore:assembleRelease --no-daemon --stacktrace
+          echo "--- Bcore dependencies ---"
+          awk '/dependencies[[:space:]]*\{/,/\}/' Bcore/build.gradle || true
+          echo "--- ClientConfiguration.java ---"
+          cat Bcore/src/main/java/top/niunaijun/blackbox/app/configuration/ClientConfiguration.java || true
+          echo "--- BlackBoxCore.doCreate() ---"
+          grep -n -A 45 'void doCreate' Bcore/src/main/java/top/niunaijun/blackbox/BlackBoxCore.java || true
+          mkdir -p ../../app/libs
+          cp Bcore/build/outputs/aar/*.aar ../../app/libs/ || true
+          cp black-reflection/build/libs/*.jar ../../app/libs/ || true
+          ls -lh ../../app/libs/
+
+      - name: Report Engine Link Status
+        run: |
+          if ls app/libs/*.aar >/dev/null 2>&1; then
+            echo "SUCCESS: Compiled NewBlackbox Bcore AAR linked into app/libs/!"
+          else
+            echo "NOTICE: Bcore AAR was not produced in this run; proceeding with PocketSpace standalone build."
+          fi
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Run Android Lint (Error Check)
+        run: gradle :app:lintDebug --stacktrace --no-daemon
+
+      - name: Run Unit Tests
+        run: gradle :app:testDebugUnitTest --stacktrace --no-daemon
+
+      - name: Build PocketSpace Debug APK
+        run: |
+          gradle :app:assembleDebug --stacktrace --no-daemon
+          echo "--- Native engine libraries bundled inside app-debug.apk ---"
+          unzip -l app/build/outputs/apk/debug/app-debug.apk | grep -E '\.so$' || true
+
+      - name: Upload Lint Report (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-lint-report
+          path: app/build/reports/lint-results-debug.html
+          if-no-files-found: ignore
+
+      - name: Upload NewBlackbox Bcore AAR
+        if: steps.build_bcore.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: NewBlackbox-Bcore-AAR
+          path: app/libs/*.aar
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload PocketSpace Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocketSpace-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
