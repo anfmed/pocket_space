@@ -715,10 +715,11 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
 
     fun launchApp(packageId: String) {
         val space = _uiState.value.activeSpace
+        val context = getApplication<Application>()
         viewModelScope.launch {
             val result = withTimeoutOrNull(LAUNCH_TIMEOUT_MS) {
                 withContext(Dispatchers.IO) {
-                    BlackBoxVirtualEngine.launchApp(packageId, space.userId)
+                    BlackBoxVirtualEngine.launchApp(packageId, space.userId, context)
                 }
             } ?: EngineResult.Failure(
                 "Engine did not respond while opening $packageId. Open Isolation → Restart Engine to reset it."

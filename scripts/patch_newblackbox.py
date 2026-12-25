@@ -1053,13 +1053,846 @@ def patch_package_installer_proxy(engine_dir: Path) -> int:
     return 1
 
 
+def find_matching_brace(text: str, open_idx: int) -> int:
+    """Return index of matching '}' for text[open_idx] == '{', skipping comments/strings."""
+    masked = mask_java_comments_and_strings(text)
+    if open_idx < 0 or open_idx >= len(masked) or masked[open_idx] != "{":
+        return -1
+    depth = 0
+    for i in range(open_idx, len(masked)):
+        ch = masked[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def detect_blackbox_helpers(engine_dir: Path) -> dict:
+    """Inspect NewBlackbox Java sources to pick guaranteed-valid helper expressions."""
+    core_path = engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/BlackBoxCore.java"
+    act_path = engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/app/BActivityThread.java"
+    bpm_path = engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/fake/frameworks/BPackageManager.java"
+
+    core_text = core_path.read_text(encoding="utf-8", errors="ignore") if core_path.exists() else ""
+    act_text = act_path.read_text(encoding="utf-8", errors="ignore") if act_path.exists() else ""
+    bpm_text = bpm_path.read_text(encoding="utf-8", errors="ignore") if bpm_path.exists() else ""
+
+    host_pkg_expr = (
+        "top.niunaijun.blackbox.BlackBoxCore.getHostPkg()"
+        if "getHostPkg()" in core_text
+        else "top.niunaijun.blackbox.BlackBoxCore.getContext().getPackageName()"
+    )
+    host_uid_expr = (
+        "top.niunaijun.blackbox.BlackBoxCore.getHostUid()"
+        if "getHostUid()" in core_text
+        else "android.os.Process.myUid()"
+    )
+    buid_expr = (
+        "top.niunaijun.blackbox.app.BActivityThread.getBUid()"
+        if "getBUid()" in act_text
+        else "-1"
+    )
+    app_pkg_expr = (
+        "top.niunaijun.blackbox.app.BActivityThread.getAppPackageName()"
+        if "getAppPackageName()" in act_text
+        else "null"
+    )
+    user_id_expr = (
+        "top.niunaijun.blackbox.app.BActivityThread.getUserId()"
+        if "getUserId()" in act_text
+        else "0"
+    )
+    bpm_exists = bpm_path.exists()
+    bpm_has_get_pkgs_for_uid = bpm_exists and bool(re.search(r"\bgetPackagesForUid\s*\(", bpm_text))
+    bpm_has_get_pkg_info = bpm_exists and bool(re.search(r"\bgetPackageInfo\s*\(", bpm_text))
+
+    return {
+        "host_pkg_expr": host_pkg_expr,
+        "host_uid_expr": host_uid_expr,
+        "buid_expr": buid_expr,
+        "app_pkg_expr": app_pkg_expr,
+        "user_id_expr": user_id_expr,
+        "bpm_exists": bpm_exists,
+        "bpm_has_get_pkgs_for_uid": bpm_has_get_pkgs_for_uid,
+        "bpm_has_get_pkg_info": bpm_has_get_pkg_info,
+    }
+
+
+def detect_hook_visibility(orig: str) -> str:
+    m_sig = re.search(
+        r"\b(public|protected)\s+Object\s+hook\s*\(\s*Object\s+\w+\s*,\s*(?:java\.lang\.reflect\.)?Method\s+\w+\s*,\s*Object\[\]\s+\w+\s*\)",
+        orig,
+    )
+    return m_sig.group(1) if m_sig else "protected"
+
+
+def has_proxy_method_annotation(orig: str, method_name: str) -> bool:
+    masked = mask_java_comments_and_strings(orig)
+    # Use raw text for matching string literals inside @ProxyMethod/@ProxyMethods
+    single_pat = rf'@ProxyMethod\s*\(\s*"{re.escape(method_name)}"\s*\)'
+    multi_pat = rf'@ProxyMethods\s*\(\s*\{{[^}}]*"{re.escape(method_name)}"[^}}]*\}}\s*\)'
+    for pat in (single_pat, multi_pat):
+        for m in re.finditer(pat, orig):
+            # Skip commented-out annotations
+            line_start = orig.rfind("\n", 0, m.start()) + 1
+            if "//" in orig[line_start : m.start()]:
+                continue
+            if masked[m.start()] == " ":
+                continue
+            return True
+    return False
+
+
+def wrap_or_inject_proxy_method(
+    orig: str,
+    method_name: str,
+    class_name: str,
+    wrapper_body: str,
+    standalone_body: str,
+    marker: str,
+) -> Tuple[str, str]:
+    """Wrap an existing @ProxyMethod('<method_name>') hook(...) via _psOrigHook, or inject a new static hook class.
+
+    Returns (updated_text, status) where status is 'wrapped', 'injected', 'skipped', or 'unsupported'.
+    """
+    if marker in orig:
+        return orig, "skipped"
+
+    vis_default = detect_hook_visibility(orig)
+
+    # Check if single @ProxyMethod("<method_name>") exists
+    single_pat = re.compile(rf'@ProxyMethod\s*\(\s*"{re.escape(method_name)}"\s*\)')
+    m_ann = None
+    for m in single_pat.finditer(orig):
+        line_start = orig.rfind("\n", 0, m.start()) + 1
+        if "//" in orig[line_start : m.start()]:
+            continue
+        m_ann = m
+        break
+
+    if m_ann is not None:
+        m_cls = re.search(r"\bclass\s+[A-Za-z_]\w*[^{]*\{", orig[m_ann.end() : m_ann.end() + 400])
+        if not m_cls:
+            return orig, "unsupported"
+        cls_open = m_ann.end() + m_cls.end() - 1
+        cls_close = find_matching_brace(orig, cls_open)
+        if cls_close == -1:
+            return orig, "unsupported"
+
+        cls_body = orig[cls_open + 1 : cls_close]
+        if "_psOrigHook" in cls_body:
+            return orig, "skipped"
+
+        hook_pat = re.compile(
+            r"((?:[ \t]*@Override[ \t]*\r?\n)?)"
+            r"([ \t]*(public|protected)[ \t]+Object[ \t]+hook[ \t]*\("
+            r"[ \t]*Object[ \t]+[A-Za-z_]\w*[ \t]*,"
+            r"[ \t]*(?:java\.lang\.reflect\.)?Method[ \t]+[A-Za-z_]\w*[ \t]*,"
+            r"[ \t]*Object\[\][ \t]+[A-Za-z_]\w*[ \t]*\)"
+            r"(?:[ \t]*throws[ \t]+[^{]+)?[ \t]*\{)",
+            re.MULTILINE,
+        )
+        m_hook = hook_pat.search(cls_body)
+        if not m_hook:
+            return orig, "unsupported"
+
+        vis = m_hook.group(3)
+        orig_sig = m_hook.group(2)
+        renamed_sig = re.sub(r"\bhook\b", "_psOrigHook", orig_sig, count=1)
+        wrapper_code = (
+            f"        // {marker}\n"
+            f"        @Override\n"
+            f"        {vis} Object hook(Object who, java.lang.reflect.Method method, Object[] args) throws Throwable {{\n"
+            f"{wrapper_body}\n"
+            f"        }}\n\n"
+        )
+        new_cls_body = (
+            cls_body[: m_hook.start()]
+            + wrapper_code
+            + renamed_sig
+            + cls_body[m_hook.end() :]
+        )
+        updated = orig[: cls_open + 1] + new_cls_body + orig[cls_close:]
+        return updated, "wrapped"
+
+    # Check if method is already inside a multi-@ProxyMethods({...}) class
+    if has_proxy_method_annotation(orig, method_name):
+        return orig, "unsupported"
+
+    # Inject a new @ProxyMethod static class before final '}'
+    close_idx = orig.rfind("}")
+    if close_idx == -1:
+        return orig, "unsupported"
+    hook_code = f"""
+    // {marker}
+    @ProxyMethod("{method_name}")
+    public static class {class_name} extends MethodHook {{
+        @Override
+        {vis_default} Object hook(Object who, java.lang.reflect.Method method, Object[] args) throws Throwable {{
+{standalone_body}
+        }}
+    }}
+"""
+    updated = orig[:close_idx] + hook_code + "\n" + orig[close_idx:]
+    return updated, "injected"
+
+
+def patch_uid_package_mapping(engine_dir: Path) -> int:
+    """Fix microG Gmail sign-in ANR: SecurityException UID [10001] != com.google.android.gms (seems to be host pkg)."""
+    path = engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/fake/service/IPackageManagerProxy.java"
+    bpms_path = engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/core/system/pm/BPackageManagerService.java"
+
+    if bpms_path.exists():
+        bpms_text = bpms_path.read_text(encoding="utf-8", errors="ignore")
+        for needle in ("getPackagesForUid", "getNameForUid", "getPackageUid"):
+            if needle in bpms_text:
+                print_context(bpms_path, bpms_text, needle, radius=14)
+
+    if not path.exists():
+        print(f"NOTICE: IPackageManagerProxy.java not found at {path}")
+        return 0
+
+    orig = path.read_text(encoding="utf-8", errors="ignore")
+    for needle in ("getPackagesForUid", "getNameForUid", "getPackageUid"):
+        if needle in orig:
+            print_context(path, orig, needle, radius=16)
+
+    if "@ProxyMethod" not in orig or "extends MethodHook" not in orig:
+        print(f"NOTICE: Unexpected MethodHook pattern in {path}; skipping UID/package mapping patch.")
+        return 0
+
+    h = detect_blackbox_helpers(engine_dir)
+    helper_name = "_psResolveVirtualPackagesForUid"
+    helper_code = f"""
+    private static String[] {helper_name}(int uid) {{
+        String hostPkg = null;
+        String appPkg = null;
+        int hostUid = -1;
+        int bUid = -1;
+        try {{
+            hostPkg = {h['host_pkg_expr']};
+            appPkg = {h['app_pkg_expr']};
+            hostUid = {h['host_uid_expr']};
+            bUid = {h['buid_expr']};
+        }} catch (Throwable ignored) {{
+        }}
+        // 1. Ask BPackageManager for virtual UID ownership first (via reflection for API compatibility)
+        try {{
+            Class<?> bpmCls = Class.forName("top.niunaijun.blackbox.fake.frameworks.BPackageManager");
+            Object bpm = bpmCls.getMethod("get").invoke(null);
+            if (bpm != null) {{
+                java.lang.reflect.Method m = bpmCls.getMethod("getPackagesForUid", int.class);
+                Object val = m.invoke(bpm, uid);
+                if (val instanceof String[]) {{
+                    String[] arr = (String[]) val;
+                    if (arr.length > 0) {{
+                        boolean onlyHost = (hostPkg != null && arr.length == 1 && hostPkg.equals(arr[0]));
+                        if (!onlyHost) {{
+                            return arr;
+                        }}
+                    }}
+                }}
+            }}
+        }} catch (Throwable ignored) {{
+        }}
+        // 2. If running inside a virtual app and queried UID is this app's virtual/host UID, return appPkg
+        if (appPkg != null && !appPkg.isEmpty() && (hostPkg == null || !hostPkg.equals(appPkg))) {{
+            if ((bUid > 0 && uid == bUid) || (hostUid > 0 && uid == hostUid) || uid == android.os.Process.myUid()) {{
+                return new String[]{{ appPkg }};
+            }}
+        }}
+        return null;
+    }}
+
+    private static boolean _psOnlyHostPkg(Object result) {{
+        String hostPkg = null;
+        try {{
+            hostPkg = {h['host_pkg_expr']};
+        }} catch (Throwable ignored) {{
+        }}
+        if (hostPkg == null || hostPkg.isEmpty()) {{
+            return false;
+        }}
+        if (result instanceof String) {{
+            return hostPkg.equals(result);
+        }}
+        if (result instanceof String[]) {{
+            String[] arr = (String[]) result;
+            return arr.length == 1 && hostPkg.equals(arr[0]);
+        }}
+        return false;
+    }}
+"""
+
+    updated = orig
+    patches = 0
+
+    if helper_name not in updated:
+        brace_idx = find_top_level_class_open_brace(updated)
+        if brace_idx == -1:
+            print(f"WARNING: Could not find top-level class brace in {path}; skipping UID/package patch.")
+            return 0
+        updated = updated[: brace_idx + 1] + helper_code + updated[brace_idx + 1 :]
+
+    pkgs_wrap_body = f"""            if (args != null && args.length > 0 && args[0] instanceof Integer) {{
+                int _psUid = (Integer) args[0];
+                String[] _psVirtual = {helper_name}(_psUid);
+                if (_psVirtual != null && _psVirtual.length > 0) {{
+                    return _psVirtual;
+                }}
+            }}
+            Object _psRes = _psOrigHook(who, method, args);
+            if ((_psRes == null || (_psRes instanceof String[] && ((String[]) _psRes).length == 0) || _psOnlyHostPkg(_psRes))
+                    && args != null && args.length > 0 && args[0] instanceof Integer) {{
+                String[] _psVirtual = {helper_name}((Integer) args[0]);
+                if (_psVirtual != null && _psVirtual.length > 0) {{
+                    return _psVirtual;
+                }}
+            }}
+            return _psRes;"""
+
+    pkgs_standalone_body = f"""            if (args != null && args.length > 0 && args[0] instanceof Integer) {{
+                String[] _psVirtual = {helper_name}((Integer) args[0]);
+                if (_psVirtual != null && _psVirtual.length > 0) {{
+                    return _psVirtual;
+                }}
+            }}
+            Object _psRes = method.invoke(who, args);
+            if ((_psRes == null || (_psRes instanceof String[] && ((String[]) _psRes).length == 0) || _psOnlyHostPkg(_psRes))
+                    && args != null && args.length > 0 && args[0] instanceof Integer) {{
+                String[] _psVirtual = {helper_name}((Integer) args[0]);
+                if (_psVirtual != null && _psVirtual.length > 0) {{
+                    return _psVirtual;
+                }}
+            }}
+            return _psRes;"""
+
+    updated, st1 = wrap_or_inject_proxy_method(
+        updated,
+        method_name="getPackagesForUid",
+        class_name="_PsGetPackagesForUid",
+        wrapper_body=pkgs_wrap_body,
+        standalone_body=pkgs_standalone_body,
+        marker="_psUidPkgMap_getPackagesForUid",
+    )
+    print(f"UID patch getPackagesForUid: {st1} in {path}")
+    if st1 in {"wrapped", "injected"}:
+        patches += 1
+
+    name_wrap_body = f"""            if (args != null && args.length > 0 && args[0] instanceof Integer) {{
+                String[] _psVirtual = {helper_name}((Integer) args[0]);
+                if (_psVirtual != null && _psVirtual.length > 0) {{
+                    return _psVirtual[0];
+                }}
+            }}
+            Object _psRes = _psOrigHook(who, method, args);
+            if ((_psRes == null || _psOnlyHostPkg(_psRes))
+                    && args != null && args.length > 0 && args[0] instanceof Integer) {{
+                String[] _psVirtual = {helper_name}((Integer) args[0]);
+                if (_psVirtual != null && _psVirtual.length > 0) {{
+                    return _psVirtual[0];
+                }}
+            }}
+            return _psRes;"""
+
+    name_standalone_body = f"""            if (args != null && args.length > 0 && args[0] instanceof Integer) {{
+                String[] _psVirtual = {helper_name}((Integer) args[0]);
+                if (_psVirtual != null && _psVirtual.length > 0) {{
+                    return _psVirtual[0];
+                }}
+            }}
+            Object _psRes = method.invoke(who, args);
+            if ((_psRes == null || _psOnlyHostPkg(_psRes))
+                    && args != null && args.length > 0 && args[0] instanceof Integer) {{
+                String[] _psVirtual = {helper_name}((Integer) args[0]);
+                if (_psVirtual != null && _psVirtual.length > 0) {{
+                    return _psVirtual[0];
+                }}
+            }}
+            return _psRes;"""
+
+    updated, st2 = wrap_or_inject_proxy_method(
+        updated,
+        method_name="getNameForUid",
+        class_name="_PsGetNameForUid",
+        wrapper_body=name_wrap_body,
+        standalone_body=name_standalone_body,
+        marker="_psUidPkgMap_getNameForUid",
+    )
+    print(f"UID patch getNameForUid: {st2} in {path}")
+    if st2 in {"wrapped", "injected"}:
+        patches += 1
+
+    pkg_uid_wrap_body = f"""            if (args != null && args.length > 0 && args[0] instanceof String) {{
+                String _psPkg = (String) args[0];
+                try {{
+                    String _psApp = {h['app_pkg_expr']};
+                    String _psHost = {h['host_pkg_expr']};
+                    int _psBUid = {h['buid_expr']};
+                    if (_psApp != null && _psApp.equals(_psPkg) && (_psHost == null || !_psHost.equals(_psPkg)) && _psBUid > 0) {{
+                        return _psBUid;
+                    }}
+                }} catch (Throwable ignored) {{
+                }}
+            }}
+            return _psOrigHook(who, method, args);"""
+
+    pkg_uid_standalone_body = f"""            if (args != null && args.length > 0 && args[0] instanceof String) {{
+                String _psPkg = (String) args[0];
+                try {{
+                    String _psApp = {h['app_pkg_expr']};
+                    String _psHost = {h['host_pkg_expr']};
+                    int _psBUid = {h['buid_expr']};
+                    if (_psApp != null && _psApp.equals(_psPkg) && (_psHost == null || !_psHost.equals(_psPkg)) && _psBUid > 0) {{
+                        return _psBUid;
+                    }}
+                }} catch (Throwable ignored) {{
+                }}
+            }}
+            return method.invoke(who, args);"""
+
+    updated, st3 = wrap_or_inject_proxy_method(
+        updated,
+        method_name="getPackageUid",
+        class_name="_PsGetPackageUid",
+        wrapper_body=pkg_uid_wrap_body,
+        standalone_body=pkg_uid_standalone_body,
+        marker="_psUidPkgMap_getPackageUid",
+    )
+    print(f"UID patch getPackageUid: {st3} in {path}")
+    if st3 in {"wrapped", "injected"}:
+        patches += 1
+
+    if patches > 0 and updated != orig:
+        path.write_text(updated, encoding="utf-8")
+    print(f"=== NewBlackbox UID/package mapping patch summary: {patches} hook(s) updated ===")
+    return patches
+
+
+def patch_fake_gms_signatures(engine_dir: Path) -> int:
+    """Fix Facebook Lite NPE crash loop & microG GoogleSignatureVerifier rejection on fake GMS PackageInfo."""
+    java_root = engine_dir / "Bcore/src/main/java"
+    if not java_root.exists():
+        print(f"NOTICE: Java directory not found at {java_root}")
+        return 0
+
+    h = detect_blackbox_helpers(engine_dir)
+    needle = "Providing fake Google Play Services info"
+    total = 0
+
+    helper_code = f"""
+    private static final ThreadLocal<Boolean> _psInGmsFix = new ThreadLocal<>();
+
+    private static android.content.pm.PackageInfo _psEnsureValidGmsPackageInfo(Object result, Object[] callArgs) {{
+        if (!(result instanceof android.content.pm.PackageInfo)) {{
+            return null;
+        }}
+        android.content.pm.PackageInfo origInfo = (android.content.pm.PackageInfo) result;
+        if (Boolean.TRUE.equals(_psInGmsFix.get())) {{
+            return origInfo;
+        }}
+        _psInGmsFix.set(Boolean.TRUE);
+        try {{
+            android.content.pm.PackageInfo info = origInfo;
+            String pkg = info.packageName;
+            int reqFlags = 0;
+            if (callArgs != null) {{
+                if (callArgs.length > 0 && callArgs[0] instanceof String) {{
+                    pkg = (String) callArgs[0];
+                }}
+                if (callArgs.length > 1 && callArgs[1] instanceof Number) {{
+                    reqFlags = ((Number) callArgs[1]).intValue();
+                }}
+            }}
+            if (pkg == null || pkg.isEmpty()) {{
+                pkg = "com.google.android.gms";
+            }}
+            int userId = 0;
+            try {{
+                userId = {h['user_id_expr']};
+            }} catch (Throwable ignored) {{
+            }}
+            // 1. If the package IS actually installed in virtual space (e.g. microG), prefer its real PackageInfo
+            try {{
+                Class<?> bpmCls = Class.forName("top.niunaijun.blackbox.fake.frameworks.BPackageManager");
+                Object bpm = bpmCls.getMethod("get").invoke(null);
+                if (bpm != null) {{
+                    int queryFlags = reqFlags | android.content.pm.PackageManager.GET_SIGNATURES;
+                    if (android.os.Build.VERSION.SDK_INT >= 28) {{
+                        queryFlags |= 0x08000000; // GET_SIGNING_CERTIFICATES
+                    }}
+                    Object realObj = bpmCls.getMethod("getPackageInfo", String.class, int.class, int.class)
+                        .invoke(bpm, pkg, queryFlags, userId);
+                    if (realObj instanceof android.content.pm.PackageInfo) {{
+                        android.content.pm.PackageInfo realInfo = (android.content.pm.PackageInfo) realObj;
+                        if (realInfo.signatures != null && realInfo.signatures.length > 0) {{
+                            return realInfo;
+                        }}
+                        if (info.applicationInfo == null && realInfo.applicationInfo != null) {{
+                            info.applicationInfo = realInfo.applicationInfo;
+                        }}
+                    }}
+                }}
+            }} catch (Throwable ignored) {{
+            }}
+            // 2. Ensure applicationInfo is never null on fake PackageInfo
+            if (info.applicationInfo == null) {{
+                android.content.pm.ApplicationInfo ai = new android.content.pm.ApplicationInfo();
+                ai.packageName = pkg;
+                ai.name = pkg;
+                info.applicationInfo = ai;
+            }}
+            // 3. Copy signatures / signingInfo from host PackageManager when available (e.g. real GMS on phone)
+            if (info.signatures == null || info.signatures.length == 0) {{
+                try {{
+                    android.content.Context ctx = top.niunaijun.blackbox.BlackBoxCore.getContext();
+                    if (ctx != null) {{
+                        android.content.pm.PackageManager hostPm = ctx.getPackageManager();
+                        @SuppressWarnings("deprecation")
+                        android.content.pm.PackageInfo hostInfo = hostPm.getPackageInfo(
+                            pkg, android.content.pm.PackageManager.GET_SIGNATURES);
+                        if (hostInfo != null && hostInfo.signatures != null && hostInfo.signatures.length > 0) {{
+                            info.signatures = hostInfo.signatures;
+                        }}
+                        if (android.os.Build.VERSION.SDK_INT >= 28 && info.signingInfo == null) {{
+                            android.content.pm.PackageInfo hostSign = hostPm.getPackageInfo(pkg, 0x08000000);
+                            if (hostSign != null && hostSign.signingInfo != null) {{
+                                info.signingInfo = hostSign.signingInfo;
+                            }}
+                        }}
+                    }}
+                }} catch (Throwable ignored) {{
+                }}
+            }}
+            // 4. Final fallback: guarantee non-null, non-empty signatures array so .signatures.length never NPEs
+            if (info.signatures == null || info.signatures.length == 0) {{
+                info.signatures = new android.content.pm.Signature[]{{
+                    new android.content.pm.Signature(new byte[]{{ 0x30, (byte) 0x82, 0x01, 0x00 }})
+                }};
+            }}
+            return info;
+        }} catch (Throwable ignored) {{
+            return result;
+        }} finally {{
+            _psInGmsFix.set(Boolean.FALSE);
+        }}
+    }}
+"""
+
+    for p in sorted(java_root.rglob("*.java")):
+        orig = p.read_text(encoding="utf-8", errors="ignore")
+        if needle not in orig:
+            continue
+
+        print_context(p, orig, needle, radius=32)
+        if "_psEnsureValidGmsPackageInfo" in orig:
+            print(f"SKIP: fake GMS signature fix already applied in {p}")
+            continue
+
+        updated = orig
+        # Inject helper into the top-level class body
+        brace_idx = find_top_level_class_open_brace(updated)
+        if brace_idx == -1:
+            print(f"WARNING: Could not find top-level class brace in {p}; skipping fake GMS patch.")
+            continue
+        updated = updated[: brace_idx + 1] + helper_code + updated[brace_idx + 1 :]
+
+        # Locate the log line and find its enclosing '{ ... }' block
+        idx = updated.find(needle)
+        if idx == -1:
+            continue
+
+        # Walk backward tracking brace depth to locate opening '{' of the enclosing if/method block
+        masked = mask_java_comments_and_strings(updated)
+        depth = 0
+        block_open = -1
+        for pos in range(idx - 1, -1, -1):
+            ch = masked[pos]
+            if ch == "}":
+                depth += 1
+            elif ch == "{":
+                if depth == 0:
+                    block_open = pos
+                    break
+                depth -= 1
+
+        if block_open == -1:
+            print(f"WARNING: Could not find enclosing block for fake GMS log in {p}")
+            continue
+        block_close = find_matching_brace(updated, block_open)
+        if block_close == -1:
+            print(f"WARNING: Could not find matching close brace for fake GMS block in {p}")
+            continue
+
+        # Check whether `args` is a parameter in the enclosing method signature
+        lookback = updated[max(0, block_open - 900) : block_open]
+        args_expr = "args" if re.search(r"\bObject\[\]\s+args\b", lookback) else "null"
+
+        block_text = updated[block_open + 1 : block_close]
+        ret_pat = re.compile(r"\breturn\s+([^;]+);")
+        new_block_text, n_repl = ret_pat.subn(
+            lambda m: f"return _psEnsureValidGmsPackageInfo({m.group(1).strip()}, {args_expr});",
+            block_text,
+        )
+        if n_repl == 0:
+            # Also handle cases where fake PackageInfo is returned from the helper right after the block
+            print(f"NOTICE: No direct 'return <expr>;' found inside fake GMS block in {p}; check context above.")
+            continue
+
+        updated = updated[: block_open + 1] + new_block_text + updated[block_close:]
+        p.write_text(updated, encoding="utf-8")
+        print(f"PATCHED {n_repl} fake GMS return(s) in {p}")
+        total += n_repl
+
+    print(f"=== NewBlackbox fake GMS signature patch summary: {total} return(s) patched ===")
+    return total
+
+
+def patch_default_category_resolve(engine_dir: Path) -> int:
+    """Fix Aurora Store ProcessPhoenix crash & split/alias launcher resolution in queryIntentActivities/resolveIntent."""
+    path = engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/fake/service/IPackageManagerProxy.java"
+    bpms_path = engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/core/system/pm/BPackageManagerService.java"
+
+    if bpms_path.exists():
+        bpms_text = bpms_path.read_text(encoding="utf-8", errors="ignore")
+        for needle in ("queryIntentActivities", "resolveIntent", "getLaunchIntentForPackage"):
+            if needle in bpms_text:
+                print_context(bpms_path, bpms_text, needle, radius=14)
+
+    if not path.exists():
+        print(f"NOTICE: IPackageManagerProxy.java not found at {path}")
+        return 0
+
+    orig = path.read_text(encoding="utf-8", errors="ignore")
+    for needle in ("queryIntentActivities", "resolveIntent"):
+        if needle in orig:
+            print_context(path, orig, needle, radius=14)
+
+    if "@ProxyMethod" not in orig or "extends MethodHook" not in orig:
+        print(f"NOTICE: Unexpected MethodHook pattern in {path}; skipping default-category resolve patch.")
+        return 0
+
+    h = detect_blackbox_helpers(engine_dir)
+    helper_name = "_psResolveLauncherFallback"
+    helper_code = f"""
+    private static final ThreadLocal<Boolean> _psInResolveFallback = new ThreadLocal<>();
+
+    private static boolean _psIsEmptyResolveResult(Object res) {{
+        if (res == null) {{
+            return true;
+        }}
+        if (res instanceof java.util.List) {{
+            return ((java.util.List<?>) res).isEmpty();
+        }}
+        try {{
+            if ("android.content.pm.ParceledListSlice".equals(res.getClass().getName())) {{
+                Object list = res.getClass().getMethod("getList").invoke(res);
+                if (list instanceof java.util.List) {{
+                    return ((java.util.List<?>) list).isEmpty();
+                }}
+            }}
+        }} catch (Throwable ignored) {{
+        }}
+        return false;
+    }}
+
+    private static Object _psWrapResolveResult(java.lang.reflect.Method method, android.content.pm.ResolveInfo ri) {{
+        if (ri == null) {{
+            return null;
+        }}
+        Class<?> retType = method.getReturnType();
+        if (retType == android.content.pm.ResolveInfo.class) {{
+            return ri;
+        }}
+        java.util.List<android.content.pm.ResolveInfo> list = new java.util.ArrayList<>();
+        list.add(ri);
+        if (java.util.List.class.isAssignableFrom(retType)) {{
+            return list;
+        }}
+        if ("android.content.pm.ParceledListSlice".equals(retType.getName())) {{
+            try {{
+                return retType.getConstructor(java.util.List.class).newInstance(list);
+            }} catch (Throwable ignored) {{
+            }}
+        }}
+        return null;
+    }}
+
+    private static android.content.pm.ResolveInfo {helper_name}(android.content.Intent intent) {{
+        if (intent == null || !android.content.Intent.ACTION_MAIN.equals(intent.getAction())) {{
+            return null;
+        }}
+        // Keep CATEGORY_INFO probes stock so PackageManager.getLaunchIntentForPackage proceeds to CATEGORY_LAUNCHER
+        if (intent.hasCategory(android.content.Intent.CATEGORY_INFO)) {{
+            return null;
+        }}
+        String pkg = intent.getPackage();
+        if ((pkg == null || pkg.isEmpty()) && intent.getComponent() != null) {{
+            pkg = intent.getComponent().getPackageName();
+        }}
+        if (pkg == null || pkg.isEmpty()) {{
+            return null;
+        }}
+        int userId = 0;
+        try {{
+            userId = {h['user_id_expr']};
+        }} catch (Throwable ignored) {{
+        }}
+        try {{
+            Class<?> bpmCls = Class.forName("top.niunaijun.blackbox.fake.frameworks.BPackageManager");
+            Object bpm = bpmCls.getMethod("get").invoke(null);
+            if (bpm == null) {{
+                return null;
+            }}
+            Object pInfoObj = bpmCls.getMethod("getPackageInfo", String.class, int.class, int.class)
+                .invoke(bpm, pkg, android.content.pm.PackageManager.GET_ACTIVITIES, userId);
+            if (!(pInfoObj instanceof android.content.pm.PackageInfo)) {{
+                return null;
+            }}
+            android.content.pm.PackageInfo pInfo = (android.content.pm.PackageInfo) pInfoObj;
+            if (pInfo.activities == null || pInfo.activities.length == 0) {{
+                return null;
+            }}
+            String hostLauncherClass = null;
+            try {{
+                android.content.Context ctx = top.niunaijun.blackbox.BlackBoxCore.getContext();
+                if (ctx != null) {{
+                    android.content.Intent hostLaunch = ctx.getPackageManager().getLaunchIntentForPackage(pkg);
+                    if (hostLaunch != null && hostLaunch.getComponent() != null) {{
+                        hostLauncherClass = hostLaunch.getComponent().getClassName();
+                    }}
+                }}
+            }} catch (Throwable ignored) {{
+            }}
+            android.content.pm.ActivityInfo picked = null;
+            if (hostLauncherClass != null) {{
+                for (android.content.pm.ActivityInfo ai : pInfo.activities) {{
+                    if (ai != null && hostLauncherClass.equals(ai.name)) {{
+                        picked = ai;
+                        break;
+                    }}
+                }}
+                if (picked == null) {{
+                    for (android.content.pm.ActivityInfo ai : pInfo.activities) {{
+                        if (ai != null && hostLauncherClass.equals(ai.targetActivity)) {{
+                            picked = ai;
+                            break;
+                        }}
+                    }}
+                }}
+            }}
+            if (picked == null) {{
+                for (android.content.pm.ActivityInfo ai : pInfo.activities) {{
+                    if (ai == null || ai.name == null) continue;
+                    String lower = ai.name.toLowerCase(java.util.Locale.US);
+                    if (ai.exported && (lower.endsWith(".mainactivity") || lower.endsWith(".main")
+                            || lower.contains("launcher") || lower.contains("splash"))) {{
+                        picked = ai;
+                        break;
+                    }}
+                }}
+            }}
+            if (picked == null) {{
+                for (android.content.pm.ActivityInfo ai : pInfo.activities) {{
+                    if (ai != null && ai.exported) {{
+                        picked = ai;
+                        break;
+                    }}
+                }}
+            }}
+            if (picked == null) {{
+                return null;
+            }}
+            android.content.pm.ResolveInfo ri = new android.content.pm.ResolveInfo();
+            ri.activityInfo = picked;
+            ri.isDefault = true;
+            return ri;
+        }} catch (Throwable ignored) {{
+            return null;
+        }}
+    }}
+"""
+
+    updated = orig
+    patches = 0
+
+    if helper_name not in updated:
+        brace_idx = find_top_level_class_open_brace(updated)
+        if brace_idx == -1:
+            print(f"WARNING: Could not find top-level class brace in {path}; skipping resolve fallback patch.")
+            return 0
+        updated = updated[: brace_idx + 1] + helper_code + updated[brace_idx + 1 :]
+
+    def build_body(orig_call: str) -> str:
+        return f"""            Object _psRes = {orig_call};
+            if (!Boolean.TRUE.equals(_psInResolveFallback.get())
+                    && _psIsEmptyResolveResult(_psRes)
+                    && args != null && args.length > 0 && args[0] instanceof android.content.Intent) {{
+                _psInResolveFallback.set(Boolean.TRUE);
+                try {{
+                    android.content.Intent _psOrig = (android.content.Intent) args[0];
+                    if (android.content.Intent.ACTION_MAIN.equals(_psOrig.getAction())
+                            && !_psOrig.hasCategory(android.content.Intent.CATEGORY_INFO)) {{
+                        // Retry 1: strip CATEGORY_DEFAULT and ensure CATEGORY_LAUNCHER
+                        if (_psOrig.hasCategory(android.content.Intent.CATEGORY_DEFAULT)) {{
+                            android.content.Intent _psRetry = new android.content.Intent(_psOrig);
+                            _psRetry.removeCategory(android.content.Intent.CATEGORY_DEFAULT);
+                            if (!_psRetry.hasCategory(android.content.Intent.CATEGORY_LAUNCHER)) {{
+                                _psRetry.addCategory(android.content.Intent.CATEGORY_LAUNCHER);
+                            }}
+                            Object[] _psRetryArgs = args.clone();
+                            _psRetryArgs[0] = _psRetry;
+                            Object _psRetryRes = {orig_call.replace('(who, method, args)', '(who, method, _psRetryArgs)')};
+                            if (!_psIsEmptyResolveResult(_psRetryRes)) {{
+                                return _psRetryRes;
+                            }}
+                        }}
+                        // Retry 2: synthesize ResolveInfo from virtual PackageInfo + host/exported launcher match
+                        android.content.pm.ResolveInfo _psRi = {helper_name}(_psOrig);
+                        Object _psWrapped = _psWrapResolveResult(method, _psRi);
+                        if (_psWrapped != null) {{
+                            return _psWrapped;
+                        }}
+                    }}
+                }} catch (Throwable ignored) {{
+                }} finally {{
+                    _psInResolveFallback.set(Boolean.FALSE);
+                }}
+            }}
+            return _psRes;"""
+
+    for m_name, cls_name in (
+        ("queryIntentActivities", "_PsQueryIntentActivities"),
+        ("resolveIntent", "_PsResolveIntent"),
+    ):
+        updated, st = wrap_or_inject_proxy_method(
+            updated,
+            method_name=m_name,
+            class_name=cls_name,
+            wrapper_body=build_body("_psOrigHook(who, method, args)"),
+            standalone_body=build_body("method.invoke(who, args)"),
+            marker=f"_psDefaultCatResolve_{m_name}",
+        )
+        print(f"Resolve fallback patch {m_name}: {st} in {path}")
+        if st in {"wrapped", "injected"}:
+            patches += 1
+
+    if patches > 0 and updated != orig:
+        path.write_text(updated, encoding="utf-8")
+    print(f"=== NewBlackbox default-category resolve patch summary: {patches} hook(s) updated ===")
+    return patches
+
+
 def log_diagnostic_sources(engine_dir: Path) -> None:
     """Print key BlackBoxCore/NativeCore/BPackageManagerService snippets for CI visibility."""
     java_candidates = [
-        (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/BlackBoxCore.java", ["ensureProperInitialization", "Reflection.unseal"]),
+        (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/BlackBoxCore.java", ["ensureProperInitialization", "Reflection.unseal", "launchApk"]),
         (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/core/NativeCore.java", ["disableHiddenApi"]),
         (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/core/system/pm/BPackageManagerService.java", ["installPackageAsUserLocked", "install finish:"]),
-        (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/fake/frameworks/BActivityManager.java", ["Failed to start activity after 3 retries"]),
+        (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/fake/frameworks/BActivityManager.java", ["Failed to start activity after 3 retries", "startActivity("]),
     ]
     for p, needles in java_candidates:
         if not p.exists():
@@ -1087,6 +1920,9 @@ def main() -> int:
     patch_launcher_watchdog(engine_dir)
     patch_bprocess_manager_null_bundle(engine_dir)
     patch_package_installer_proxy(engine_dir)
+    patch_uid_package_mapping(engine_dir)
+    patch_fake_gms_signatures(engine_dir)
+    patch_default_category_resolve(engine_dir)
 
     cpp_root = engine_dir / "Bcore/src/main/cpp"
     if not cpp_root.exists():

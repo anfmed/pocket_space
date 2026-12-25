@@ -529,7 +529,7 @@ object BlackBoxVirtualEngine {
         }
     }
 
-    fun launchApp(packageName: String, userId: Int): EngineResult {
+    fun launchApp(packageName: String, userId: Int, context: Context? = null): EngineResult {
         val core = coreInstance()
             ?: return EngineResult.Unavailable(unavailableMessage("Cannot launch isolated app."))
         return runCatching {
@@ -539,12 +539,148 @@ object BlackBoxVirtualEngine {
                 Int::class.javaPrimitiveType
             ).invoke(core, packageName, userId) as? Boolean ?: false
             if (launched) {
-                EngineResult.Success("Opening inside Space #$userId")
-            } else {
-                EngineResult.Failure("Could not launch $packageName inside Space #$userId (no launcher activity or not installed)")
+                return@runCatching EngineResult.Success("Opening inside Space #$userId")
             }
+
+            val installed = isInstalled(packageName, userId)
+            Log.w(TAG, "launchApk($packageName, user=$userId) returned false (installed=$installed); trying explicit launcher fallback")
+
+            // Fallback 1: BPackageManager.getLaunchIntentForPackage -> core.startActivity
+            val bLaunchIntent = resolveVirtualLaunchIntent(core, packageName, userId)
+            if (bLaunchIntent != null) {
+                bLaunchIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (startVirtualActivity(core, bLaunchIntent, userId)) {
+                    Log.i(TAG, "launchApp fallback #1 (BPackageManager launch intent) succeeded for $packageName")
+                    return@runCatching EngineResult.Success("Opening inside Space #$userId")
+                }
+            }
+
+            // Fallback 2: Host PackageManager launch component (fixes cloned split-APK / activity-alias apps like Brave)
+            val hostComp = context?.let { ctx ->
+                runCatching {
+                    ctx.packageManager.getLaunchIntentForPackage(packageName)?.component
+                }.getOrNull()
+                    ?: runCatching {
+                        val probe = android.content.Intent(android.content.Intent.ACTION_MAIN)
+                            .addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+                            .setPackage(packageName)
+                        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            ctx.packageManager.queryIntentActivities(
+                                probe,
+                                PackageManager.ResolveInfoFlags.of(0)
+                            )
+                        } else {
+                            @Suppress("DEPRECATION")
+                            ctx.packageManager.queryIntentActivities(probe, 0)
+                        }.firstOrNull()?.activityInfo
+                        resolved?.let { android.content.ComponentName(it.packageName, it.name) }
+                    }.getOrNull()
+            }
+            if (hostComp != null) {
+                val explicit = android.content.Intent(android.content.Intent.ACTION_MAIN)
+                    .addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+                    .setComponent(hostComp)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (startVirtualActivity(core, explicit, userId)) {
+                    Log.i(TAG, "launchApp fallback #2 (host component ${hostComp.flattenToShortString()}) succeeded for $packageName")
+                    return@runCatching EngineResult.Success("Opening inside Space #$userId")
+                }
+            }
+
+            // Fallback 3: Pick matching main/launcher/exported activity directly from virtual PackageInfo
+            val vComp = resolveVirtualActivityFallback(core, packageName, userId)
+            if (vComp != null) {
+                val explicit = android.content.Intent(android.content.Intent.ACTION_MAIN)
+                    .addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+                    .setComponent(vComp)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (startVirtualActivity(core, explicit, userId)) {
+                    Log.i(TAG, "launchApp fallback #3 (virtual activity ${vComp.flattenToShortString()}) succeeded for $packageName")
+                    return@runCatching EngineResult.Success("Opening inside Space #$userId")
+                }
+            }
+
+            EngineResult.Failure(
+                if (installed) {
+                    "Could not launch $packageName inside Space #$userId (no launchable activity found)"
+                } else {
+                    "Could not launch $packageName inside Space #$userId (not installed in Space #$userId)"
+                }
+            )
         }.getOrElse {
+            Log.e(TAG, "launchApp($packageName, user=$userId) error", it)
             EngineResult.Failure("Launch error: ${unwrapCauseMessage(it)}")
+        }
+    }
+
+    private fun resolveVirtualLaunchIntent(core: Any, packageName: String, userId: Int): android.content.Intent? {
+        runCatching {
+            val bpm = core.javaClass.getMethod("getBPackageManager").invoke(core)
+                ?: Class.forName("top.niunaijun.blackbox.fake.frameworks.BPackageManager")
+                    .getMethod("get").invoke(null)
+            return bpm?.javaClass?.getMethod(
+                "getLaunchIntentForPackage",
+                String::class.java,
+                Int::class.javaPrimitiveType
+            )?.invoke(bpm, packageName, userId) as? android.content.Intent
+        }
+        return null
+    }
+
+    private fun resolveVirtualActivityFallback(
+        core: Any,
+        packageName: String,
+        userId: Int
+    ): android.content.ComponentName? {
+        return runCatching {
+            val pInfo = core.javaClass.getMethod(
+                "getPackageInfo",
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            ).invoke(core, packageName, PackageManager.GET_ACTIVITIES, userId) as? android.content.pm.PackageInfo
+            val acts = pInfo?.activities ?: return@runCatching null
+            val picked = acts.firstOrNull { act ->
+                val lower = act.name.lowercase()
+                act.exported && (
+                    lower.endsWith(".mainactivity") ||
+                        lower.endsWith(".main") ||
+                        lower.contains("launcher") ||
+                        lower.contains("splash")
+                    )
+            } ?: acts.firstOrNull { it.exported }
+                ?: return@runCatching null
+            android.content.ComponentName(packageName, picked.name)
+        }.getOrNull()
+    }
+
+    private fun startVirtualActivity(core: Any, intent: android.content.Intent, userId: Int): Boolean {
+        val started = runCatching {
+            core.javaClass.getMethod(
+                "startActivity",
+                android.content.Intent::class.java,
+                Int::class.javaPrimitiveType
+            ).invoke(core, intent, userId)
+            true
+        }.getOrElse { err ->
+            Log.w(TAG, "core.startActivity failed for ${intent.component}: ${unwrapCauseMessage(err)}")
+            false
+        }
+        if (started) return true
+
+        // Secondary fallback: invoke BActivityManager.get().startActivity(intent, userId)
+        return runCatching {
+            val bamCls = Class.forName("top.niunaijun.blackbox.fake.frameworks.BActivityManager")
+            val bam = bamCls.getMethod("get").invoke(null) ?: return@runCatching false
+            bamCls.getMethod(
+                "startActivity",
+                android.content.Intent::class.java,
+                Int::class.javaPrimitiveType
+            ).invoke(bam, intent, userId)
+            true
+        }.getOrElse { err ->
+            Log.w(TAG, "BActivityManager.startActivity failed for ${intent.component}: ${unwrapCauseMessage(err)}")
+            false
         }
     }
 
