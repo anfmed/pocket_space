@@ -30,6 +30,8 @@ import com.pocketspace.app.model.VirtualSpace
 @Composable
 fun IsolationScreen(
     space: VirtualSpace,
+    hasAllFilesAccess: Boolean,
+    onRequestStorageAccess: () -> Unit,
     onUpdateIsolation: ((IsolationConfig) -> IsolationConfig) -> Unit,
     onClearCache: () -> Unit,
     onExportBackup: () -> Unit
@@ -143,6 +145,39 @@ fun IsolationScreen(
         ) {
             Column(
                 modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "File Picker & Storage Access",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = if (hasAllFilesAccess) {
+                        "Granted. Apps inside ${space.name} (such as Messenger, Facebook, or browsers) can pick and send files from your phone storage."
+                    } else {
+                        "Grant All Files access so apps inside ${space.name} (like Messenger or Facebook) can open Android's file picker and attach photos or documents."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (!hasAllFilesAccess) {
+                    Button(
+                        onClick = onRequestStorageAccess,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Grant File Access")
+                    }
+                }
+            }
+        }
+
+        Card(
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
@@ -151,7 +186,7 @@ fun IsolationScreen(
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "Powered directly by NewBlackbox (Bcore). Cloned apps, sideloaded APKs, microG, and Aurora Store run inside isolated per-space containers (Space #${space.userId}). No Android Work Profile or DevicePolicyManager APIs are used.",
+                    text = "Powered by PocketSpace Core. Cloned apps, sideloaded APKs, microG, F-Droid, and Aurora Store run inside isolated containers (Space #${space.userId}). No Android Work Profile or DevicePolicyManager APIs are used.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

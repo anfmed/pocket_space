@@ -30,6 +30,18 @@ object BlackBoxVirtualEngine {
     @Volatile
     private var attached = false
 
+    private val ensuredUsers = mutableSetOf<Int>()
+
+    private val hiddenSystemStubPackages = setOf(
+        "com.google.android.gsf",
+        "com.google.android.configupdater",
+        "com.google.android.onetimeinitializer",
+        "com.google.android.partnersetup",
+        "com.google.android.feedback",
+        "com.google.android.syncadapters.calendar",
+        "com.google.android.setupwizard"
+    )
+
     val isEngineAvailable: Boolean by lazy {
         runCatching {
             Class.forName(CORE_CLASS)
@@ -75,15 +87,33 @@ object BlackBoxVirtualEngine {
 
     fun ensureSpaceUser(userId: Int) {
         val core = coreInstance() ?: return
-        runCatching {
-            core.javaClass.getMethod("createUser", Int::class.javaPrimitiveType)
-                .invoke(core, userId)
+        synchronized(ensuredUsers) {
+            if (userId in ensuredUsers) return
+            val existingUsers = runCatching {
+                @Suppress("UNCHECKED_CAST")
+                core.javaClass.getMethod("getUsers").invoke(core) as? List<Any>
+            }.getOrNull()
+            val alreadyExists = existingUsers?.any { userObj ->
+                runCatching {
+                    userObj.javaClass.getField("id").getInt(userObj) == userId
+                }.getOrDefault(false)
+            } ?: false
+            if (!alreadyExists) {
+                runCatching {
+                    core.javaClass.getMethod("createUser", Int::class.javaPrimitiveType)
+                        .invoke(core, userId)
+                }
+            }
+            ensuredUsers.add(userId)
         }
     }
 
     fun deleteSpaceUser(userId: Int) {
         if (userId <= 0) return
         val core = coreInstance() ?: return
+        synchronized(ensuredUsers) {
+            ensuredUsers.remove(userId)
+        }
         runCatching {
             core.javaClass.getMethod("deleteUser", Int::class.javaPrimitiveType)
                 .invoke(core, userId)
@@ -95,6 +125,51 @@ object BlackBoxVirtualEngine {
         return runCatching {
             core.javaClass.getMethod("isInstallGms", Int::class.javaPrimitiveType)
                 .invoke(core, userId) as? Boolean ?: false
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Distinguishes open-source microG GmsCore / Companion from Host Google Play / GMS,
+     * since both use the package names com.google.android.gms & com.android.vending.
+     */
+    fun isMicroGPackageInstalled(context: Context, userId: Int): Boolean {
+        val core = coreInstance() ?: return false
+        val pm = context.packageManager
+        return runCatching {
+            @Suppress("UNCHECKED_CAST")
+            val pkgs = core.javaClass.getMethod(
+                "getInstalledPackages",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            ).invoke(core, PackageManager.GET_ACTIVITIES, userId) as? List<android.content.pm.PackageInfo>
+                ?: return@runCatching false
+            val gms = pkgs.firstOrNull { it.packageName == "com.google.android.gms" }
+            val vending = pkgs.firstOrNull { it.packageName == "com.android.vending" }
+            val hasMicroGActivity = listOfNotNull(gms, vending).any { pInfo ->
+                pInfo.activities?.any { act ->
+                    act.name?.contains("microg", ignoreCase = true) == true
+                } == true
+            }
+            if (hasMicroGActivity) return@runCatching true
+            // Fallback: check APK archive metadata inside BlackBox app dir
+            val gmsSrc = gms?.applicationInfo?.sourceDir ?: return@runCatching false
+            val archive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(
+                    gmsSrc,
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_ACTIVITIES.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageArchiveInfo(gmsSrc, PackageManager.GET_ACTIVITIES)
+            }
+            val label = archive?.applicationInfo?.let { info ->
+                info.sourceDir = gmsSrc
+                info.publicSourceDir = gmsSrc
+                runCatching { pm.getApplicationLabel(info).toString() }.getOrNull()
+            }
+            label?.contains("microg", ignoreCase = true) == true ||
+                archive?.activities?.any { it.name?.contains("microg", ignoreCase = true) == true } == true ||
+                (gms.versionName?.contains("microg", ignoreCase = true) == true)
         }.getOrDefault(false)
     }
 
@@ -172,6 +247,8 @@ object BlackBoxVirtualEngine {
         for (info in rawAppInfos) {
             val pkg = info.packageName ?: continue
             if (!seen.add(pkg)) continue
+            // Hide non-launchable internal GMS helper stubs so every icon on the Space launcher works
+            if (pkg in hiddenSystemStubPackages) continue
 
             val label = resolveLabel(pm, info, pkg)
             val version = resolveVersion(pm, info, pkg)
@@ -202,6 +279,7 @@ object BlackBoxVirtualEngine {
                         "com.google.android.gms" -> "microG / Google Services"
                         "com.android.vending" -> "Store / Companion"
                         "com.aurora.store" -> "Aurora OSS"
+                        "org.fdroid.fdroid" -> "F-Droid"
                         else -> if (hostHasPkg) "Cloned from phone" else "Installed APK"
                     },
                     category = AppCategory.UTILITIES,
@@ -357,8 +435,14 @@ object BlackBoxVirtualEngine {
             return EngineResult.Failure("APK file is missing or empty: ${apkFile.name}")
         }
         return runCatching {
+            val startedMs = System.currentTimeMillis()
+            // Ensure BlackBox :black process can read the APK regardless of internal directory umask
+            runCatching { apkFile.setReadable(true, false) }
+
             val expectedPkg = resolveArchivePackageName(context, apkFile)
             val beforePkgs = listInstalledPackageNames(userId)
+
+            Log.i(TAG, "installApkFile start: ${apkFile.name} (${apkFile.length()} bytes, pkg=$expectedPkg, user=$userId)")
 
             val method = core.javaClass.getMethod(
                 "installPackageAsUser",
@@ -366,9 +450,12 @@ object BlackBoxVirtualEngine {
                 Int::class.javaPrimitiveType
             )
             val result = method.invoke(core, apkFile, userId)
+            val elapsedMs = System.currentTimeMillis() - startedMs
             val rawSuccess = extractSuccess(result)
             val rawMsg = extractErrorMessage(result)
             val resolvedPkg = extractPackageName(result)?.takeIf { it.isNotBlank() } ?: expectedPkg
+
+            Log.i(TAG, "installApkFile end: ${apkFile.name} in ${elapsedMs}ms success=$rawSuccess pkg=$resolvedPkg msg=$rawMsg")
 
             if (!rawSuccess) {
                 Log.e(TAG, "installApkFile(${apkFile.name}, user=$userId) failed: $rawMsg")

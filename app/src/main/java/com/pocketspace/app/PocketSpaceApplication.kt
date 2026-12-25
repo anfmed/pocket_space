@@ -20,13 +20,18 @@ class PocketSpaceApplication : Application() {
         if (mainProcess) {
             installCrashRecorder(base)
             resetSafeModeIfUpgraded(base)
-            // Detect whether the previous launch died natively (e.g. SIGSEGV/SIGABRT inside Bcore)
+            // Detect whether the previous launch ACTUALLY crashed natively (not a normal recents swipe-away)
             val prevStage = readPrefsValue(base, KEY_STAGE)
             if (prevStage != null && prevStage != STAGE_OK && prevStage != STAGE_SAFE_MODE) {
-                safeModeActive = true
-                lastStartupDiagnostic = buildDiagnosticReport(base, prevStage)
-                writePrefsValue(base, KEY_STAGE, STAGE_SAFE_MODE)
-                return
+                if (wasRealCrashExit(base)) {
+                    safeModeActive = true
+                    lastStartupDiagnostic = buildDiagnosticReport(base, prevStage)
+                    writePrefsValue(base, KEY_STAGE, STAGE_SAFE_MODE)
+                    return
+                } else {
+                    // Normal OS kill / SwipeUpClean while initializing: clear stale stage and boot normally
+                    writePrefsValue(base, KEY_STAGE, STAGE_OK)
+                }
             }
             writePrefsValue(base, KEY_STAGE, STAGE_ATTACHING)
         } else {
@@ -97,6 +102,24 @@ class PocketSpaceApplication : Application() {
             appendLine("--- Recorded Java Exception ---")
             appendLine(prevCrash)
         }
+    }
+
+    private fun wasRealCrashExit(base: Context): Boolean {
+        if (!readCrashFile(base).isNullOrBlank()) return true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return true
+        return runCatching {
+            val am = base.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                ?: return@runCatching false
+            val latest = am.getHistoricalProcessExitReasons(base.packageName, 0, 5)
+            if (latest.isEmpty()) return@runCatching false
+            latest.any { info ->
+                info.reason == ApplicationExitInfo.REASON_CRASH ||
+                    info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE ||
+                    info.reason == ApplicationExitInfo.REASON_ANR ||
+                    info.reason == ApplicationExitInfo.REASON_INITIALIZATION_FAILURE ||
+                    info.reason == ApplicationExitInfo.REASON_SIGNALED
+            }
+        }.getOrDefault(false)
     }
 
     private fun readHistoricalExitReasons(context: Context): String? {

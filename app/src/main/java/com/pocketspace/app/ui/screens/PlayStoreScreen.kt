@@ -18,6 +18,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -64,6 +65,7 @@ fun PlayStoreScreen(
     microGInstalled: Boolean,
     playStoreInstalled: Boolean,
     auroraInstalled: Boolean,
+    fdroidInstalled: Boolean,
     hostApps: List<HostAppInfo>,
     cloningPackages: Set<String>,
     busyTaskLabel: String?,
@@ -73,8 +75,10 @@ fun PlayStoreScreen(
     onRefreshHostApps: () -> Unit,
     onInstallMicroG: () -> Unit,
     onInstallAuroraStore: () -> Unit,
+    onInstallFDroid: () -> Unit,
     onInstallHostGms: () -> Unit,
     onUninstallGms: () -> Unit,
+    onCancelTask: () -> Unit,
     onUninstallApp: (String) -> Unit,
     onOpenApp: (String) -> Unit,
     onImportApkClick: () -> Unit,
@@ -82,6 +86,7 @@ fun PlayStoreScreen(
 ) {
     var activeTab by remember { mutableIntStateOf(0) }
     var query by remember { mutableStateOf("") }
+    var confirmHostGmsOverwrite by remember { mutableStateOf(false) }
 
     val installedPkgIds = remember(space.installedApps) {
         space.installedApps.map { it.packageId }.toSet()
@@ -119,9 +124,9 @@ fun PlayStoreScreen(
                 )
                 Text(
                     text = if (engineLinked) {
-                        "${space.name} (Space #${space.userId}) · Real BlackBox install"
+                        "${space.name} (Space #${space.userId}) · PocketSpace Core"
                     } else {
-                        "BlackBox engine inactive — open Safe Mode details to retry"
+                        "PocketSpace Core inactive — restart app to retry"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -145,12 +150,22 @@ fun PlayStoreScreen(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.1f))
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
-                    Text(
-                        text = busyTaskLabel,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = busyTaskLabel,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onCancelTask) {
+                            Text("Cancel")
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
                     if (downloadProgress != null) {
                         LinearProgressIndicator(
                             progress = { downloadProgress / 100f },
@@ -323,11 +338,11 @@ fun PlayStoreScreen(
                 ) {
                     item {
                         RuntimeInstallCard(
-                            title = "microG Services & Companion",
+                            title = "microG Services & Companion (Recommended)",
                             subtitle = if (microGInstalled) {
-                                "Installed in ${space.name} (open-source Google Services replacement)"
+                                "Installed in ${space.name}. Open-source Google Services replacement designed to work without root."
                             } else {
-                                "Downloads official latest APKs from github.com/microg/GmsCore and installs them directly inside ${space.name}."
+                                "Downloads official latest APKs from github.com/microg/GmsCore and installs them inside ${space.name}."
                             },
                             installed = microGInstalled,
                             openPackageId = if (playStoreInstalled) "com.android.vending" else "com.google.android.gms",
@@ -345,13 +360,13 @@ fun PlayStoreScreen(
                         RuntimeInstallCard(
                             title = "Aurora Store (Open-Source Play Client)",
                             subtitle = if (auroraInstalled) {
-                                "Installed as a real app icon inside ${space.name}. Open it to search & install Play Store apps."
+                                "Installed inside ${space.name}. Open it to browse & install apps from Google Play anonymously."
                             } else {
-                                "Downloads the official open-source Aurora Store APK from F-Droid and installs it as a real app inside ${space.name}."
+                                "Downloads the official open-source Aurora Store APK from F-Droid and installs it inside ${space.name}."
                             },
                             installed = auroraInstalled,
                             openPackageId = "com.aurora.store",
-                            installLabel = "Install Aurora",
+                            installLabel = "Install Aurora Store",
                             enabled = engineLinked && busyTaskLabel == null,
                             onInstall = onInstallAuroraStore,
                             onOpen = onOpenApp,
@@ -361,17 +376,41 @@ fun PlayStoreScreen(
 
                     item {
                         RuntimeInstallCard(
-                            title = "Host Google Play / GMS (BlackBox)",
-                            subtitle = if (gmsInstalled) {
-                                "BlackBox reports GMS active in ${space.name}."
+                            title = "F-Droid (Open-Source App Store)",
+                            subtitle = if (fdroidInstalled) {
+                                "Installed inside ${space.name}. Open it to discover & install open-source Android apps."
                             } else {
-                                "Attempts to clone Google Play Services & Play Store from this phone via BlackBoxCore.installGms()."
+                                "Downloads the official F-Droid client APK from f-droid.org and installs it inside ${space.name}."
                             },
-                            installed = gmsInstalled,
-                            openPackageId = "com.android.vending",
-                            installLabel = "Install Host GMS",
+                            installed = fdroidInstalled,
+                            openPackageId = "org.fdroid.fdroid",
+                            installLabel = "Install F-Droid",
                             enabled = engineLinked && busyTaskLabel == null,
-                            onInstall = onInstallHostGms,
+                            onInstall = onInstallFDroid,
+                            onOpen = onOpenApp,
+                            onRemove = { onUninstallApp("org.fdroid.fdroid") }
+                        )
+                    }
+
+                    item {
+                        RuntimeInstallCard(
+                            title = "Host Google Play / GMS (Experimental)",
+                            subtitle = if (gmsInstalled && !microGInstalled) {
+                                "Host GMS is installed in ${space.name}. Note: Host Play Store often crashes on unrooted Android 13+ — microG + Aurora Store is recommended."
+                            } else {
+                                "Warning: Overwrites microG because both use com.google.android.gms / com.android.vending. Host Play Store frequently fails without root."
+                            },
+                            installed = gmsInstalled && !microGInstalled,
+                            openPackageId = "com.android.vending",
+                            installLabel = "Install Host GMS (Experimental)",
+                            enabled = engineLinked && busyTaskLabel == null,
+                            onInstall = {
+                                if (microGInstalled) {
+                                    confirmHostGmsOverwrite = true
+                                } else {
+                                    onInstallHostGms()
+                                }
+                            },
                             onOpen = onOpenApp,
                             onRemove = onUninstallGms
                         )
@@ -468,6 +507,31 @@ fun PlayStoreScreen(
                 }
             }
         }
+    }
+
+    if (confirmHostGmsOverwrite) {
+        AlertDialog(
+            onDismissRequest = { confirmHostGmsOverwrite = false },
+            title = { Text("Overwrite microG?") },
+            text = {
+                Text(
+                    "Host Google Play Services uses the exact same package names as microG, so installing it will replace microG in ${space.name}. On unrooted Android 13+, Host Play Store often fails to open. Use Aurora Store + F-Droid with microG for best reliability."
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    confirmHostGmsOverwrite = false
+                    onInstallHostGms()
+                }) {
+                    Text("Replace Anyway")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmHostGmsOverwrite = false }) {
+                    Text("Keep microG")
+                }
+            }
+        )
     }
 }
 

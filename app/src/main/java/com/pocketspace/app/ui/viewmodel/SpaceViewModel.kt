@@ -2,6 +2,7 @@ package com.pocketspace.app.ui.viewmodel
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -18,12 +19,14 @@ import com.pocketspace.app.model.IsolationConfig
 import com.pocketspace.app.model.SpaceFileEntry
 import com.pocketspace.app.model.VirtualSpace
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 enum class SpaceRoute {
@@ -31,20 +34,22 @@ enum class SpaceRoute {
     INSTALL,
     SPACES,
     ISOLATION,
-    FILES,
-    BROWSER
+    FILES
 }
 
 data class SpaceUiState(
     val spaces: List<VirtualSpace> = emptyList(),
     val activeSpaceId: String = "",
     val route: SpaceRoute = SpaceRoute.HOME,
+    val routeBackStack: List<SpaceRoute> = emptyList(),
     val hostApps: List<HostAppInfo> = emptyList(),
     val cloningPackages: Set<String> = emptySet(),
     val gmsInstalled: Boolean = false,
     val microGInstalled: Boolean = false,
     val playStoreInstalled: Boolean = false,
     val auroraInstalled: Boolean = false,
+    val fdroidInstalled: Boolean = false,
+    val hasAllFilesAccess: Boolean = false,
     val engineLinked: Boolean = false,
     val busyTaskLabel: String? = null,
     val downloadProgress: Int? = null,
@@ -73,6 +78,8 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(SpaceUiState())
     val uiState: StateFlow<SpaceUiState> = _uiState.asStateFlow()
 
+    private var activeTaskJob: Job? = null
+
     init {
         migrateLegacyFakeSeedIfNeeded()
         val initialSpaces = repository.loadSpaces().map { it.copy(installedApps = emptyList()) }
@@ -82,16 +89,13 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
             spaces = initialSpaces,
             activeSpaceId = firstSpace.id,
             engineLinked = BlackBoxVirtualEngine.isEngineActive,
-            spaceFiles = storageManager.listSpaceFiles(firstSpace.id)
+            hasAllFilesAccess = storageManager.hasAllFilesAccess(),
+            spaceFiles = storageManager.listSpaceFiles(firstSpace.id, firstSpace.userId)
         )
         syncActiveSpaceApps()
         refreshHostApps()
     }
 
-    /**
-     * Clears pre-v4 mock seed data (fake WhatsApp/Notion/Clash Royale and fake emails)
-     * so every space reflects only real BlackBoxCore containers.
-     */
     private fun migrateLegacyFakeSeedIfNeeded() {
         val version = prefs.getInt(KEY_SCHEMA_VERSION, 0)
         if (version < CURRENT_SCHEMA_VERSION) {
@@ -102,12 +106,21 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun navigate(route: SpaceRoute) {
+    fun navigate(route: SpaceRoute, pushHistory: Boolean = true) {
         _uiState.update { state ->
+            if (state.route == route) return@update state
+            val updatedStack = if (pushHistory) {
+                (state.routeBackStack.filterNot { it == route } + state.route).takeLast(10)
+            } else {
+                state.routeBackStack
+            }
+            val active = state.activeSpace
             state.copy(
                 route = route,
+                routeBackStack = updatedStack,
+                hasAllFilesAccess = storageManager.hasAllFilesAccess(),
                 spaceFiles = if (route == SpaceRoute.FILES || route == SpaceRoute.INSTALL) {
-                    storageManager.listSpaceFiles(state.activeSpaceId)
+                    storageManager.listSpaceFiles(active.id, active.userId)
                 } else {
                     state.spaceFiles
                 }
@@ -121,48 +134,98 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Handles Android system back gesture / button.
+     * Returns true if consumed internally; false only when already at root HOME with empty history.
+     */
+    fun navigateBack(): Boolean {
+        val state = _uiState.value
+        if (state.route == SpaceRoute.HOME && state.routeBackStack.isEmpty()) {
+            return false
+        }
+        if (state.routeBackStack.isNotEmpty()) {
+            val previous = state.routeBackStack.last()
+            val remaining = state.routeBackStack.dropLast(1)
+            _uiState.update { st ->
+                st.copy(
+                    route = previous,
+                    routeBackStack = remaining,
+                    hasAllFilesAccess = storageManager.hasAllFilesAccess()
+                )
+            }
+            return true
+        }
+        if (state.route != SpaceRoute.HOME) {
+            _uiState.update { it.copy(route = SpaceRoute.HOME) }
+            return true
+        }
+        return false
+    }
+
     fun selectSpace(spaceId: String) {
         storageManager.ensureSpaceDirectories(spaceId)
         _uiState.update { state ->
+            val target = state.spaces.firstOrNull { it.id == spaceId } ?: state.activeSpace
             state.copy(
                 activeSpaceId = spaceId,
                 route = SpaceRoute.HOME,
-                spaceFiles = storageManager.listSpaceFiles(spaceId)
+                routeBackStack = emptyList(),
+                spaceFiles = storageManager.listSpaceFiles(target.id, target.userId)
             )
         }
         syncActiveSpaceApps()
     }
 
-    /**
-     * Queries BlackBoxCore directly for apps actually installed inside the active virtual space.
-     * Nothing fake is ever kept or displayed.
-     */
+    fun refreshStoragePermission() {
+        _uiState.update { it.copy(hasAllFilesAccess = storageManager.hasAllFilesAccess()) }
+    }
+
+    fun buildAllFilesAccessIntent(): Intent = storageManager.buildAllFilesAccessIntent()
+
+    fun cancelBusyTask() {
+        activeTaskJob?.cancel()
+        activeTaskJob = null
+        _uiState.update {
+            it.copy(
+                busyTaskLabel = null,
+                downloadProgress = null,
+                message = "Task cancelled"
+            )
+        }
+        syncActiveSpaceApps()
+    }
+
     fun syncActiveSpaceApps() {
         val context = getApplication<Application>()
         val targetSpace = _uiState.value.activeSpace
         viewModelScope.launch {
-            val (liveApps, gmsFlag, microGFlag, storeFlag, auroraFlag) = withContext(Dispatchers.IO) {
+            val sync = withContext(Dispatchers.IO) {
                 BlackBoxVirtualEngine.ensureSpaceUser(targetSpace.userId)
                 val apps = BlackBoxVirtualEngine.listInstalledApps(context, targetSpace.userId)
-                val pkgSet = apps.map { it.packageId }.toSet()
+                val pkgSet = BlackBoxVirtualEngine.listInstalledPackageNames(targetSpace.userId)
                 val gms = BlackBoxVirtualEngine.isGmsInstalled(targetSpace.userId)
-                val microG = "com.google.android.gms" in pkgSet
+                val microG = BlackBoxVirtualEngine.isMicroGPackageInstalled(context, targetSpace.userId)
                 val store = "com.android.vending" in pkgSet
                 val aurora = "com.aurora.store" in pkgSet
-                SyncResult(apps, gms, microG, store, aurora)
+                val fdroid = "org.fdroid.fdroid" in pkgSet
+                val files = storageManager.listSpaceFiles(targetSpace.id, targetSpace.userId)
+                SyncResult(apps, gms, microG, store, aurora, fdroid, files)
             }
             _uiState.update { state ->
                 val updatedSpaces = state.spaces.map { sp ->
-                    if (sp.id == targetSpace.id) sp.copy(installedApps = liveApps) else sp
+                    if (sp.id == targetSpace.id) sp.copy(installedApps = sync.apps) else sp
                 }
                 if (state.activeSpaceId == targetSpace.id) {
                     state.copy(
                         spaces = updatedSpaces,
                         engineLinked = BlackBoxVirtualEngine.isEngineActive,
-                        gmsInstalled = gmsFlag,
-                        microGInstalled = microGFlag,
-                        playStoreInstalled = storeFlag,
-                        auroraInstalled = auroraFlag
+                        hasAllFilesAccess = storageManager.hasAllFilesAccess(),
+                        gmsInstalled = sync.gmsInstalled,
+                        microGInstalled = sync.microGInstalled,
+                        playStoreInstalled = sync.playStoreInstalled,
+                        auroraInstalled = sync.auroraInstalled,
+                        fdroidInstalled = sync.fdroidInstalled,
+                        spaceFiles = sync.files
                     )
                 } else {
                     state.copy(spaces = updatedSpaces)
@@ -182,7 +245,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun createSpace(name: String, purpose: String, googleAccount: String?, quotaGb: Int) {
+    fun createSpace(name: String, purpose: String, profileLabel: String?, quotaGb: Int) {
         val cleanName = name.trim()
         if (cleanName.isEmpty()) return
         val id = "space-${System.currentTimeMillis()}"
@@ -195,8 +258,8 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
             id = id,
             userId = nextUserId,
             name = cleanName,
-            purpose = purpose.trim().ifEmpty { "Isolated virtual container" },
-            googleAccount = googleAccount?.trim()?.takeIf { it.isNotEmpty() },
+            purpose = purpose.trim().ifEmpty { "Isolated container for apps & files" },
+            googleAccount = profileLabel?.trim()?.takeIf { it.isNotEmpty() },
             storageQuotaGb = quotaGb,
             accentHex = 0xFF057A55,
             isolation = IsolationConfig(),
@@ -207,7 +270,8 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
                 spaces = state.spaces + newSpace,
                 activeSpaceId = id,
                 route = SpaceRoute.HOME,
-                spaceFiles = storageManager.listSpaceFiles(id),
+                routeBackStack = emptyList(),
+                spaceFiles = storageManager.listSpaceFiles(id, nextUserId),
                 message = "$cleanName (Space #$nextUserId) created"
             )
         }
@@ -228,7 +292,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
             state.copy(
                 spaces = remaining,
                 activeSpaceId = next.id,
-                spaceFiles = storageManager.listSpaceFiles(next.id),
+                spaceFiles = storageManager.listSpaceFiles(next.id, next.userId),
                 message = "${target.name} deleted"
             )
         }
@@ -238,12 +302,14 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
     fun installHostGmsForActiveSpace() {
         val space = _uiState.value.activeSpace
         if (_uiState.value.busyTaskLabel != null) return
-        viewModelScope.launch {
+        activeTaskJob = viewModelScope.launch {
             _uiState.update { it.copy(busyTaskLabel = "Installing host Google Play / GMS...", downloadProgress = null) }
-            val result = withContext(Dispatchers.IO) {
-                BlackBoxVirtualEngine.ensureSpaceUser(space.userId)
-                BlackBoxVirtualEngine.installGms(space.userId)
-            }
+            val result = withTimeoutOrNull(INSTALL_TIMEOUT_MS) {
+                withContext(Dispatchers.IO) {
+                    BlackBoxVirtualEngine.ensureSpaceUser(space.userId)
+                    BlackBoxVirtualEngine.installGms(space.userId)
+                }
+            } ?: EngineResult.Failure("Host GMS install timed out after ${INSTALL_TIMEOUT_MS / 1000}s")
             _uiState.update {
                 it.copy(
                     busyTaskLabel = null,
@@ -251,6 +317,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
                     message = resultMessage(result)
                 )
             }
+            activeTaskJob = null
             syncActiveSpaceApps()
         }
     }
@@ -258,7 +325,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
     fun uninstallGmsForActiveSpace() {
         val space = _uiState.value.activeSpace
         if (_uiState.value.busyTaskLabel != null) return
-        viewModelScope.launch {
+        activeTaskJob = viewModelScope.launch {
             _uiState.update { it.copy(busyTaskLabel = "Removing GMS from ${space.name}...") }
             val result = withContext(Dispatchers.IO) {
                 BlackBoxVirtualEngine.uninstallGms(space.userId)
@@ -269,23 +336,20 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
                     message = resultMessage(result)
                 )
             }
+            activeTaskJob = null
             syncActiveSpaceApps()
         }
     }
 
-    /**
-     * Downloads real open-source microG Services + Companion APKs from github.com/microg/GmsCore
-     * and installs them directly inside the active virtual space via BlackBoxCore.
-     */
     fun installMicroGForActiveSpace() {
         val space = _uiState.value.activeSpace
         if (_uiState.value.busyTaskLabel != null) return
         if (!BlackBoxVirtualEngine.isEngineActive) {
-            showMessage("Cannot install microG: BlackBox engine is not active.")
+            showMessage("Cannot install microG: PocketSpace Core is not active.")
             return
         }
 
-        viewModelScope.launch {
+        activeTaskJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(busyTaskLabel = "Checking latest microG release...", downloadProgress = null)
             }
@@ -298,6 +362,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
                         message = "Failed to fetch microG release: ${err.message}"
                     )
                 }
+                activeTaskJob = null
                 return@launch
             }
 
@@ -331,10 +396,13 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(busyTaskLabel = "Installing ${asset.label} into ${space.name}...", downloadProgress = null)
                 }
-                val installResult = withContext(Dispatchers.IO) {
-                    BlackBoxVirtualEngine.ensureSpaceUser(space.userId)
-                    BlackBoxVirtualEngine.installApkFile(file, space.userId, getApplication())
-                }
+                val installResult = withTimeoutOrNull(INSTALL_TIMEOUT_MS) {
+                    withContext(Dispatchers.IO) {
+                        BlackBoxVirtualEngine.ensureSpaceUser(space.userId)
+                        BlackBoxVirtualEngine.installApkFile(file, space.userId, getApplication())
+                    }
+                } ?: EngineResult.Failure("Install timed out after ${INSTALL_TIMEOUT_MS / 1000}s")
+
                 when (installResult) {
                     is EngineResult.Success -> outcomes.add("${asset.label}: installed")
                     is EngineResult.Failure -> outcomes.add("${asset.label}: ${installResult.message}")
@@ -346,40 +414,53 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     busyTaskLabel = null,
                     downloadProgress = null,
-                    spaceFiles = storageManager.listSpaceFiles(space.id),
+                    spaceFiles = storageManager.listSpaceFiles(space.id, space.userId),
                     message = outcomes.joinToString(" · ")
                 )
             }
+            activeTaskJob = null
             syncActiveSpaceApps()
         }
     }
 
-    /**
-     * Downloads real open-source Aurora Store APK from F-Droid and installs it directly
-     * inside the active virtual space as a real launchable app icon.
-     */
     fun installAuroraStoreForActiveSpace() {
+        installRemoteSingleApp(
+            label = "Aurora Store",
+            fetchAsset = { OpenSourceInstaller.fetchAuroraStoreAsset() }
+        )
+    }
+
+    fun installFDroidForActiveSpace() {
+        installRemoteSingleApp(
+            label = "F-Droid",
+            fetchAsset = { OpenSourceInstaller.fetchFDroidAsset() }
+        )
+    }
+
+    private fun installRemoteSingleApp(
+        label: String,
+        fetchAsset: () -> Result<com.pocketspace.app.core.engine.RemoteApkAsset>
+    ) {
         val space = _uiState.value.activeSpace
         if (_uiState.value.busyTaskLabel != null) return
         if (!BlackBoxVirtualEngine.isEngineActive) {
-            showMessage("Cannot install Aurora Store: BlackBox engine is not active.")
+            showMessage("Cannot install $label: PocketSpace Core is not active.")
             return
         }
 
-        viewModelScope.launch {
+        activeTaskJob = viewModelScope.launch {
             _uiState.update {
-                it.copy(busyTaskLabel = "Checking Aurora Store on F-Droid...", downloadProgress = null)
+                it.copy(busyTaskLabel = "Checking $label on F-Droid...", downloadProgress = null)
             }
-            val asset = withContext(Dispatchers.IO) {
-                OpenSourceInstaller.fetchAuroraStoreAsset()
-            }.getOrElse { err ->
+            val asset = withContext(Dispatchers.IO) { fetchAsset() }.getOrElse { err ->
                 _uiState.update {
                     it.copy(
                         busyTaskLabel = null,
                         downloadProgress = null,
-                        message = "Failed to reach F-Droid: ${err.message}"
+                        message = "Failed to reach F-Droid for $label: ${err.message}"
                     )
                 }
+                activeTaskJob = null
                 return@launch
             }
 
@@ -387,13 +468,13 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
             val apkFile = withContext(Dispatchers.IO) {
                 OpenSourceInstaller.downloadApk(asset, apkDir) { p ->
                     val mb = formatMb(p.downloadedBytes)
-                    val label = if (p.percent != null) {
-                        "Downloading Aurora Store (${p.percent}% · $mb)"
+                    val progressLabel = if (p.percent != null) {
+                        "Downloading $label (${p.percent}% · $mb)"
                     } else {
-                        "Downloading Aurora Store ($mb)"
+                        "Downloading $label ($mb)"
                     }
                     _uiState.update { st ->
-                        st.copy(busyTaskLabel = label, downloadProgress = p.percent)
+                        st.copy(busyTaskLabel = progressLabel, downloadProgress = p.percent)
                     }
                 }
             }.getOrElse { err ->
@@ -401,49 +482,53 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         busyTaskLabel = null,
                         downloadProgress = null,
-                        message = "Aurora Store download failed: ${err.message}"
+                        message = "$label download failed: ${err.message}"
                     )
                 }
+                activeTaskJob = null
                 return@launch
             }
 
             _uiState.update {
-                it.copy(busyTaskLabel = "Installing Aurora Store into ${space.name}...", downloadProgress = null)
+                it.copy(busyTaskLabel = "Installing $label into ${space.name}...", downloadProgress = null)
             }
-            val installResult = withContext(Dispatchers.IO) {
-                BlackBoxVirtualEngine.ensureSpaceUser(space.userId)
-                BlackBoxVirtualEngine.installApkFile(apkFile, space.userId, getApplication())
-            }
+            val installResult = withTimeoutOrNull(INSTALL_TIMEOUT_MS) {
+                withContext(Dispatchers.IO) {
+                    BlackBoxVirtualEngine.ensureSpaceUser(space.userId)
+                    BlackBoxVirtualEngine.installApkFile(apkFile, space.userId, getApplication())
+                }
+            } ?: EngineResult.Failure(
+                "$label install timed out after ${INSTALL_TIMEOUT_MS / 1000}s — the engine may be busy. Try tapping Install on the APK File tab after restarting PocketSpace."
+            )
 
             _uiState.update {
                 it.copy(
                     busyTaskLabel = null,
                     downloadProgress = null,
-                    spaceFiles = storageManager.listSpaceFiles(space.id),
+                    spaceFiles = storageManager.listSpaceFiles(space.id, space.userId),
                     message = when (installResult) {
-                        is EngineResult.Success -> "Aurora Store installed! Open it from ${space.name}."
+                        is EngineResult.Success -> "$label installed! Open it from ${space.name}."
                         is EngineResult.Failure -> installResult.message
                         is EngineResult.Unavailable -> installResult.message
                     }
                 )
             }
+            activeTaskJob = null
             syncActiveSpaceApps()
         }
     }
 
-    /**
-     * Clones a real app installed on main Android into the active space.
-     * ONLY shows up on the space launcher if BlackBoxCore actually reports success.
-     */
     fun cloneHostApp(hostApp: HostAppInfo) {
         val space = _uiState.value.activeSpace
         if (hostApp.packageId in _uiState.value.cloningPackages) return
         viewModelScope.launch {
             _uiState.update { it.copy(cloningPackages = it.cloningPackages + hostApp.packageId) }
-            val result = withContext(Dispatchers.IO) {
-                BlackBoxVirtualEngine.ensureSpaceUser(space.userId)
-                BlackBoxVirtualEngine.cloneHostPackage(hostApp.packageId, space.userId)
-            }
+            val result = withTimeoutOrNull(INSTALL_TIMEOUT_MS) {
+                withContext(Dispatchers.IO) {
+                    BlackBoxVirtualEngine.ensureSpaceUser(space.userId)
+                    BlackBoxVirtualEngine.cloneHostPackage(hostApp.packageId, space.userId)
+                }
+            } ?: EngineResult.Failure("${hostApp.name} clone timed out after ${INSTALL_TIMEOUT_MS / 1000}s")
             _uiState.update {
                 it.copy(
                     cloningPackages = it.cloningPackages - hostApp.packageId,
@@ -458,14 +543,10 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * Copies a user-selected APK file into the space and installs it directly into BlackBoxCore.
-     * Never adds a fake app card if BlackBoxCore fails to install it.
-     */
     fun importApk(uri: Uri) {
         val space = _uiState.value.activeSpace
         if (_uiState.value.busyTaskLabel != null) return
-        viewModelScope.launch {
+        activeTaskJob = viewModelScope.launch {
             _uiState.update { it.copy(busyTaskLabel = "Copying & installing APK...", downloadProgress = null) }
             val copyResult = withContext(Dispatchers.IO) {
                 storageManager.importApkIntoSpace(space.id, uri)
@@ -474,14 +555,17 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(busyTaskLabel = null, message = "Could not read APK: ${err.message ?: "unknown error"}")
                 }
+                activeTaskJob = null
                 return@launch
             }
             val apkPath = copied.apkPath
             val installResult = if (apkPath != null) {
-                withContext(Dispatchers.IO) {
-                    BlackBoxVirtualEngine.ensureSpaceUser(space.userId)
-                    BlackBoxVirtualEngine.installApkFile(File(apkPath), space.userId, getApplication())
-                }
+                withTimeoutOrNull(INSTALL_TIMEOUT_MS) {
+                    withContext(Dispatchers.IO) {
+                        BlackBoxVirtualEngine.ensureSpaceUser(space.userId)
+                        BlackBoxVirtualEngine.installApkFile(File(apkPath), space.userId, getApplication())
+                    }
+                } ?: EngineResult.Failure("${copied.name} install timed out after ${INSTALL_TIMEOUT_MS / 1000}s")
             } else {
                 EngineResult.Failure("APK copy path missing")
             }
@@ -489,7 +573,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     busyTaskLabel = null,
-                    spaceFiles = storageManager.listSpaceFiles(space.id),
+                    spaceFiles = storageManager.listSpaceFiles(space.id, space.userId),
                     message = when (installResult) {
                         is EngineResult.Success -> "${copied.name} installed into ${space.name}!"
                         is EngineResult.Failure -> installResult.message
@@ -497,25 +581,77 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 )
             }
+            activeTaskJob = null
             syncActiveSpaceApps()
         }
     }
 
+    fun importAnyFile(uri: Uri) {
+        val space = _uiState.value.activeSpace
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                storageManager.importFileIntoSpace(space.id, uri)
+            }
+            val msg = result.fold(
+                onSuccess = { entry -> "Imported ${entry.name} to ${entry.folder}" },
+                onFailure = { err -> "Import failed: ${err.message ?: "unknown error"}" }
+            )
+            _uiState.update {
+                it.copy(
+                    spaceFiles = storageManager.listSpaceFiles(space.id, space.userId),
+                    message = msg
+                )
+            }
+        }
+    }
+
+    fun exportFileToDownloads(entry: SpaceFileEntry) {
+        val space = _uiState.value.activeSpace
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                storageManager.exportFileToMainDownloads(space.name, entry)
+            }
+            val msg = result.fold(
+                onSuccess = { it },
+                onFailure = { err -> "Transfer failed: ${err.message ?: "unknown error"}" }
+            )
+            showMessage(msg)
+        }
+    }
+
+    fun exportFileToUri(entry: SpaceFileEntry, destUri: Uri) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                storageManager.exportFileToUri(entry, destUri)
+            }
+            val msg = result.fold(
+                onSuccess = { it },
+                onFailure = { err -> "Save failed: ${err.message ?: "unknown error"}" }
+            )
+            showMessage(msg)
+        }
+    }
+
+    fun buildShareIntent(entry: SpaceFileEntry): Result<Intent> = storageManager.buildShareIntent(entry)
+
     fun installSavedApkFile(entry: SpaceFileEntry) {
         val space = _uiState.value.activeSpace
         if (_uiState.value.busyTaskLabel != null) return
-        viewModelScope.launch {
+        activeTaskJob = viewModelScope.launch {
             _uiState.update { it.copy(busyTaskLabel = "Installing ${entry.name}...", downloadProgress = null) }
-            val installResult = withContext(Dispatchers.IO) {
-                BlackBoxVirtualEngine.ensureSpaceUser(space.userId)
-                BlackBoxVirtualEngine.installApkFile(File(entry.absolutePath), space.userId, getApplication())
-            }
+            val installResult = withTimeoutOrNull(INSTALL_TIMEOUT_MS) {
+                withContext(Dispatchers.IO) {
+                    BlackBoxVirtualEngine.ensureSpaceUser(space.userId)
+                    BlackBoxVirtualEngine.installApkFile(File(entry.absolutePath), space.userId, getApplication())
+                }
+            } ?: EngineResult.Failure("${entry.name} install timed out after ${INSTALL_TIMEOUT_MS / 1000}s")
             _uiState.update {
                 it.copy(
                     busyTaskLabel = null,
                     message = resultMessage(installResult)
                 )
             }
+            activeTaskJob = null
             syncActiveSpaceApps()
         }
     }
@@ -543,12 +679,6 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateGoogleAccount(email: String?) {
-        val cleaned = email?.trim()?.takeIf { it.isNotEmpty() }
-        updateActiveSpace { it.copy(googleAccount = cleaned) }
-        showMessage(if (cleaned != null) "Space note set to $cleaned" else "Cleared space account note")
-    }
-
     fun updateIsolation(transform: (IsolationConfig) -> IsolationConfig) {
         updateActiveSpace { it.copy(isolation = transform(it.isolation)) }
     }
@@ -569,7 +699,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
         val file = storageManager.exportBackupJson(space.id, json)
         _uiState.update {
             it.copy(
-                spaceFiles = storageManager.listSpaceFiles(space.id),
+                spaceFiles = storageManager.listSpaceFiles(space.id, space.userId),
                 message = "Backup saved to ${file.name}"
             )
         }
@@ -578,8 +708,9 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteFile(entry: SpaceFileEntry) {
         if (storageManager.deleteFile(entry.absolutePath)) {
             _uiState.update {
+                val active = it.activeSpace
                 it.copy(
-                    spaceFiles = storageManager.listSpaceFiles(it.activeSpaceId),
+                    spaceFiles = storageManager.listSpaceFiles(active.id, active.userId),
                     message = "Deleted ${entry.name}"
                 )
             }
@@ -627,7 +758,6 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
     private fun persistAndUpdate(transform: (SpaceUiState) -> SpaceUiState) {
         _uiState.update { current ->
             val next = transform(current)
-            // Persist container config without caching stale fake installed app lists
             val toSave = next.spaces.map { it.copy(installedApps = emptyList()) }
             repository.saveSpaces(toSave)
             next
@@ -639,12 +769,15 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
         val gmsInstalled: Boolean,
         val microGInstalled: Boolean,
         val playStoreInstalled: Boolean,
-        val auroraInstalled: Boolean
+        val auroraInstalled: Boolean,
+        val fdroidInstalled: Boolean,
+        val files: List<SpaceFileEntry>
     )
 
     companion object {
         private const val KEY_SPACES = "virtual_spaces_json"
         private const val KEY_SCHEMA_VERSION = "schema_version"
         private const val CURRENT_SCHEMA_VERSION = 4
+        private const val INSTALL_TIMEOUT_MS = 60_000L
     }
 }

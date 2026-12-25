@@ -148,7 +148,7 @@ fun SpacesScreen(
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "${space.installedApps.size} apps · $usedMb MB / ${space.storageQuotaGb} GB · ${space.googleAccount ?: "Guest"}",
+                            text = "${space.installedApps.size} apps · $usedMb MB / ${space.storageQuotaGb} GB · ${space.googleAccount ?: "Standalone"}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -160,8 +160,8 @@ fun SpacesScreen(
 
     if (createOpen) {
         var name by remember { mutableStateOf("") }
-        var purpose by remember { mutableStateOf("Separate apps & Play Store account") }
-        var account by remember { mutableStateOf("") }
+        var purpose by remember { mutableStateOf("Isolated container for apps & files") }
+        var profileLabel by remember { mutableStateOf("") }
 
         AlertDialog(
             onDismissRequest = { createOpen = false },
@@ -183,9 +183,10 @@ fun SpacesScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
-                        value = account,
-                        onValueChange = { account = it },
-                        label = { Text("Google account (optional)") },
+                        value = profileLabel,
+                        onValueChange = { profileLabel = it },
+                        label = { Text("Profile label (optional)") },
+                        placeholder = { Text("e.g. Work, Social, Gaming") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -195,7 +196,7 @@ fun SpacesScreen(
                 Button(
                     enabled = name.trim().isNotEmpty(),
                     onClick = {
-                        onCreateSpace(name, purpose, account.ifBlank { null }, 16)
+                        onCreateSpace(name, purpose, profileLabel.ifBlank { null }, 16)
                         createOpen = false
                     }
                 ) {

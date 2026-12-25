@@ -715,6 +715,45 @@ def patch_java_hidden_fields(engine_dir: Path) -> int:
     return total
 
 
+BRANDING_REPLACEMENTS = [
+    ("BlackBox Core", "PocketSpace Core"),
+    ("Blackbox Core", "PocketSpace Core"),
+    ("Core services are running", "PocketSpace Core is running"),
+    ("BlackBox is running", "PocketSpace is running"),
+    ("BlackBox virtual", "PocketSpace virtual"),
+]
+
+
+def patch_branding_strings(engine_dir: Path) -> int:
+    """Rename BlackBox Core foreground notification strings to PocketSpace Core."""
+    roots = [
+        engine_dir / "Bcore/src/main/java",
+        engine_dir / "Bcore/src/main/res",
+    ]
+    total = 0
+    for root in roots:
+        if not root.exists():
+            continue
+        for p in sorted(root.rglob("*")):
+            if not p.is_file() or p.suffix.lower() not in {".java", ".kt", ".xml"}:
+                continue
+            orig = p.read_text(encoding="utf-8", errors="ignore")
+            updated = orig
+            file_hits = 0
+            for old, new in BRANDING_REPLACEMENTS:
+                count = updated.count(old)
+                if count > 0:
+                    updated = updated.replace(old, new)
+                    file_hits += count
+            if file_hits > 0 and updated != orig:
+                print_context(p, orig, "BlackBox Core", radius=4)
+                p.write_text(updated, encoding="utf-8")
+                print(f"PATCHED branding ({file_hits} replacement(s)) in {p}")
+                total += file_hits
+    print(f"=== NewBlackbox branding patch summary: {total} replacement(s) applied ===")
+    return total
+
+
 def log_diagnostic_sources(engine_dir: Path) -> None:
     """Print key BlackBoxCore/NativeCore/BPackageManagerService snippets for CI visibility."""
     java_candidates = [
@@ -743,6 +782,7 @@ def main() -> int:
         return 1
 
     log_diagnostic_sources(engine_dir)
+    patch_branding_strings(engine_dir)
     patch_java_hidden_fields(engine_dir)
 
     cpp_root = engine_dir / "Bcore/src/main/cpp"

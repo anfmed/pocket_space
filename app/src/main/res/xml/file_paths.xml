@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <files-path
+        name="pocketspace_files"
+        path="spaces/" />
+    <files-path
+        name="blackbox_files"
+        path="blackbox/" />
+    <external-files-path
+        name="pocketspace_ext"
+        path="." />
+    <cache-path
+        name="pocketspace_cache"
+        path="." />
+</paths>

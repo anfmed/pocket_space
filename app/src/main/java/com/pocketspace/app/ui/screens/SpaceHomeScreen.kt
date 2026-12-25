@@ -59,7 +59,6 @@ fun SpaceHomeScreen(
     onRefreshApps: () -> Unit,
     onOpenInstaller: () -> Unit,
     onOpenFiles: () -> Unit,
-    onOpenBrowser: () -> Unit,
     onOpenIsolation: () -> Unit,
     onOpenSpaces: () -> Unit,
     onLaunchApp: (InstalledApp) -> Unit,
@@ -162,7 +161,7 @@ fun SpaceHomeScreen(
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = if (engineLinked) "BlackBox engine active" else "BlackBox engine inactive",
+                        text = if (engineLinked) "PocketSpace Core active" else "PocketSpace Core inactive",
                         style = MaterialTheme.typography.labelSmall,
                         color = if (engineLinked) Color(0xFFA7F3D0) else Color(0xFFFDE68A)
                     )
@@ -233,11 +232,6 @@ fun SpaceHomeScreen(
             item {
                 AppGridTile(label = "Files", onClick = onOpenFiles) {
                     SystemTileIcon("files", size = 54.dp)
-                }
-            }
-            item {
-                AppGridTile(label = "Browser", onClick = onOpenBrowser) {
-                    SystemTileIcon("browser", size = 54.dp)
                 }
             }
             item {

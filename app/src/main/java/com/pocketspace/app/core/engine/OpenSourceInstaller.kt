@@ -31,6 +31,8 @@ object OpenSourceInstaller {
     private const val USER_AGENT = "PocketSpace-Android/3.0"
     private const val MICROG_LATEST_API = "https://api.github.com/repos/microg/GmsCore/releases/latest"
     private const val FDROID_AURORA_API = "https://f-droid.org/api/v1/packages/com.aurora.store"
+    private const val FDROID_CLIENT_API = "https://f-droid.org/api/v1/packages/org.fdroid.fdroid"
+    private const val FDROID_DIRECT_URL = "https://f-droid.org/F-Droid.apk"
     private const val MAX_REDIRECTS = 6
 
     fun fetchMicroGAssets(): Result<List<RemoteApkAsset>> = runCatching {
@@ -91,6 +93,31 @@ object OpenSourceInstaller {
             label = "Aurora Store",
             expectedSizeBytes = -1L
         )
+    }
+
+    fun fetchFDroidAsset(): Result<RemoteApkAsset> = runCatching {
+        val versionCode = runCatching {
+            val raw = httpGetString(FDROID_CLIENT_API)
+            JSONObject(raw).optLong("suggestedVersionCode", -1L)
+        }.getOrDefault(-1L)
+
+        if (versionCode > 0L) {
+            RemoteApkAsset(
+                name = "org.fdroid.fdroid_$versionCode.apk",
+                downloadUrl = "https://f-droid.org/repo/org.fdroid.fdroid_$versionCode.apk",
+                packageId = "org.fdroid.fdroid",
+                label = "F-Droid",
+                expectedSizeBytes = -1L
+            )
+        } else {
+            RemoteApkAsset(
+                name = "F-Droid.apk",
+                downloadUrl = FDROID_DIRECT_URL,
+                packageId = "org.fdroid.fdroid",
+                label = "F-Droid",
+                expectedSizeBytes = -1L
+            )
+        }
     }
 
     fun downloadApk(
