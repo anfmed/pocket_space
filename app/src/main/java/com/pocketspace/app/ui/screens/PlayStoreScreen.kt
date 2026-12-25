@@ -342,7 +342,7 @@ fun PlayStoreScreen(
                             subtitle = if (microGInstalled) {
                                 "Installed in ${space.name}. Open-source Google Services replacement designed to work without root."
                             } else {
-                                "Downloads official latest APKs from github.com/microg/GmsCore and installs them inside ${space.name}."
+                                "Downloads official latest APKs from microG (GitHub & microg.org repo fallback) and installs them inside ${space.name}."
                             },
                             installed = microGInstalled,
                             openPackageId = if (playStoreInstalled) "com.android.vending" else "com.google.android.gms",

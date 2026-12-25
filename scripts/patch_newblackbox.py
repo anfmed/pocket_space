@@ -754,12 +754,312 @@ def patch_branding_strings(engine_dir: Path) -> int:
     return total
 
 
+LAUNCHER_WATCHDOG_FIELDS = """
+    private final android.os.Handler _psLaunchHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable _psLaunchWatchdog = new Runnable() {
+        @Override
+        public void run() {
+            if (!isFinishing() && !isDestroyed()) {
+                android.util.Log.w("SplashScreen", "Watchdog timeout reached in LauncherActivity; finishing");
+                android.widget.Toast.makeText(
+                    LauncherActivity.this,
+                    "App took too long to open. Please try again.",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show();
+                finish();
+            }
+        }
+    };
+"""
+
+
+def inject_after_method_open_brace(text: str, method_pattern: str, snippet: str) -> Tuple[str, bool]:
+    """Insert snippet immediately after the opening '{' of a matching method declaration."""
+    m = re.search(method_pattern, text)
+    if not m:
+        return text, False
+    brace_idx = text.find("{", m.start())
+    if brace_idx == -1:
+        return text, False
+    # If the method begins with super.<method>(...), insert right after that statement so Java stays valid.
+    after = text[brace_idx + 1 :]
+    super_match = re.match(r"\s*(super\.\w+\([^;]*\);)", after)
+    if super_match:
+        insert_pos = brace_idx + 1 + super_match.end()
+    else:
+        insert_pos = brace_idx + 1
+    updated = text[:insert_pos] + "\n" + snippet + "\n" + text[insert_pos:]
+    return updated, True
+
+
+def patch_launcher_watchdog(engine_dir: Path) -> int:
+    """Prevent LauncherActivity from hanging forever on a stuck splash screen."""
+    path = engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/app/LauncherActivity.java"
+    if not path.exists():
+        print(f"NOTICE: LauncherActivity.java not found at {path}")
+        return 0
+    orig = path.read_text(encoding="utf-8", errors="ignore")
+    print_context(path, orig, "onCreate", radius=14)
+    print_context(path, orig, "launchAppAsync", radius=24)
+
+    if "_psLaunchWatchdog" in orig:
+        print(f"SKIP: LauncherActivity watchdog already applied in {path}")
+        return 0
+
+    brace_idx = find_top_level_class_open_brace(orig)
+    if brace_idx == -1:
+        print(f"WARNING: Could not find class brace in {path}; skipping watchdog patch.")
+        return 0
+
+    updated = orig[: brace_idx + 1] + LAUNCHER_WATCHDOG_FIELDS + orig[brace_idx + 1 :]
+
+    # Schedule 10s watchdog in onCreate()
+    updated, ok_create = inject_after_method_open_brace(
+        updated,
+        r"\b(?:protected|public)\s+void\s+onCreate\s*\([^)]*\)",
+        "        _psLaunchHandler.removeCallbacks(_psLaunchWatchdog);\n"
+        "        _psLaunchHandler.postDelayed(_psLaunchWatchdog, 10000L);",
+    )
+    if not ok_create:
+        print(f"WARNING: Could not locate onCreate() in {path}; skipping watchdog patch.")
+        return 0
+
+    # Cancel watchdog in onPause()
+    cancel_stmt = "        _psLaunchHandler.removeCallbacks(_psLaunchWatchdog);"
+    if re.search(r"\b(?:protected|public)\s+void\s+onPause\s*\(\s*\)", updated):
+        updated, _ = inject_after_method_open_brace(
+            updated,
+            r"\b(?:protected|public)\s+void\s+onPause\s*\(\s*\)",
+            cancel_stmt,
+        )
+    else:
+        close_idx = updated.rfind("}")
+        if close_idx != -1:
+            updated = (
+                updated[:close_idx]
+                + "\n    @Override\n    protected void onPause() {\n"
+                + "        _psLaunchHandler.removeCallbacks(_psLaunchWatchdog);\n"
+                + "        super.onPause();\n    }\n"
+                + updated[close_idx:]
+            )
+
+    # Cancel watchdog in onDestroy()
+    if re.search(r"\b(?:protected|public)\s+void\s+onDestroy\s*\(\s*\)", updated):
+        updated, _ = inject_after_method_open_brace(
+            updated,
+            r"\b(?:protected|public)\s+void\s+onDestroy\s*\(\s*\)",
+            cancel_stmt,
+        )
+    else:
+        close_idx = updated.rfind("}")
+        if close_idx != -1:
+            updated = (
+                updated[:close_idx]
+                + "\n    @Override\n    protected void onDestroy() {\n"
+                + "        _psLaunchHandler.removeCallbacks(_psLaunchWatchdog);\n"
+                + "        super.onDestroy();\n    }\n"
+                + updated[close_idx:]
+            )
+
+    path.write_text(updated, encoding="utf-8")
+    print(f"PATCHED LauncherActivity 10s watchdog in {path}")
+    return 1
+
+
+def patch_bprocess_manager_null_bundle(engine_dir: Path) -> int:
+    """Prevent NullPointerException in BProcessManagerService.initAppProcessL when ProviderCall returns null."""
+    path = engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/core/system/BProcessManagerService.java"
+    if not path.exists():
+        print(f"NOTICE: BProcessManagerService.java not found at {path}")
+        return 0
+    orig = path.read_text(encoding="utf-8", errors="ignore")
+    print_context(path, orig, "initAppProcessL", radius=26)
+
+    if "_psNullBundleGuard" in orig:
+        print(f"SKIP: BProcessManagerService null-bundle guard already applied in {path}")
+        return 0
+
+    m_method = re.search(
+        r"\b(private|public|protected)?\s*(boolean|void)\s+initAppProcessL\s*\([^)]*\)\s*\{",
+        orig,
+    )
+    if not m_method:
+        print(f"NOTICE: Could not match initAppProcessL signature in {path}; skipping null-bundle patch.")
+        return 0
+
+    ret_type = m_method.group(2)
+    ret_stmt = "return false;" if ret_type == "boolean" else "return;"
+    search_start = m_method.end()
+    search_window = orig[search_start : search_start + 1800]
+
+    # Match `[final] Bundle <var> = ProviderCall.callSafely(...);`
+    m_call = re.search(
+        r"([ \t]*)(?:final\s+)?Bundle\s+([A-Za-z_]\w*)\s*=\s*(ProviderCall\.callSafely\s*\([^;]*\))\s*;",
+        search_window,
+        re.DOTALL,
+    )
+    if not m_call:
+        print(f"NOTICE: Could not match ProviderCall.callSafely(...) assignment inside initAppProcessL; skipping.")
+        return 0
+
+    indent = m_call.group(1)
+    var_name = m_call.group(2)
+    call_expr = m_call.group(3)
+    # Strip any trailing `final ` safely by storing retry in a non-final local variable
+    raw_stmt = m_call.group(0)
+    non_final_stmt = re.sub(r"\bfinal\s+", "", raw_stmt, count=1)
+    guard = (
+        f"{non_final_stmt}"
+        f"\n{indent}// _psNullBundleGuard: retry once & avoid NPE leaving zombie ProcessRecord\n"
+        f"{indent}if ({var_name} == null) {{\n"
+        f"{indent}    try {{ Thread.sleep(250L); }} catch (InterruptedException ignored) {{}}\n"
+        f"{indent}    {var_name} = {call_expr};\n"
+        f"{indent}}}\n"
+        f"{indent}if ({var_name} == null) {{\n"
+        f'{indent}    android.util.Log.e("BProcessManager", "ProviderCall returned null in initAppProcessL");\n'
+        f"{indent}    {ret_stmt}\n"
+        f"{indent}}}\n"
+    )
+    abs_start = search_start + m_call.start()
+    abs_end = search_start + m_call.end()
+    updated = orig[:abs_start] + guard + orig[abs_end:]
+    path.write_text(updated, encoding="utf-8")
+    print(f"PATCHED BProcessManagerService.initAppProcessL null-bundle guard in {path}")
+    return 1
+
+
+def patch_package_installer_proxy(engine_dir: Path) -> int:
+    """Fix Aurora Store crash: SecurityException in IPackageInstaller.getMySessions() under host UID."""
+    path = engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/fake/service/IPackageManagerProxy.java"
+    if not path.exists():
+        print(f"NOTICE: IPackageManagerProxy.java not found at {path}")
+        return 0
+    orig = path.read_text(encoding="utf-8", errors="ignore")
+    if "getPackageInstaller" in orig:
+        print_context(path, orig, "getPackageInstaller", radius=16)
+        print(f"NOTICE: IPackageManagerProxy.java already mentions getPackageInstaller; skipping injection.")
+        return 0
+    if "_PsGetPackageInstaller" in orig:
+        print(f"SKIP: _PsGetPackageInstaller already applied in {path}")
+        return 0
+
+    if "@ProxyMethod" not in orig or "extends MethodHook" not in orig:
+        print(f"NOTICE: Unexpected MethodHook pattern in {path}; skipping getPackageInstaller patch.")
+        return 0
+
+    # Match hook visibility from existing MethodHook subclasses in the same file
+    m_sig = re.search(
+        r"\b(public|protected)\s+Object\s+hook\s*\(\s*Object\s+\w+\s*,\s*Method\s+\w+\s*,\s*Object\[\]\s+\w+\s*\)",
+        orig,
+    )
+    vis = m_sig.group(1) if m_sig else "protected"
+
+    # Match host pkg helper present in BlackBoxCore
+    core_path = engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/BlackBoxCore.java"
+    core_text = core_path.read_text(encoding="utf-8", errors="ignore") if core_path.exists() else ""
+    if "getHostPkg()" in core_text:
+        host_pkg_expr = "top.niunaijun.blackbox.BlackBoxCore.getHostPkg()"
+    else:
+        host_pkg_expr = "top.niunaijun.blackbox.BlackBoxCore.getContext().getPackageName()"
+
+    hook_code = f"""
+    @ProxyMethod("getPackageInstaller")
+    public static class _PsGetPackageInstaller extends MethodHook {{
+        @Override
+        {vis} Object hook(Object who, java.lang.reflect.Method method, Object[] args) throws Throwable {{
+            Object raw = method.invoke(who, args);
+            if (raw == null) {{
+                return null;
+            }}
+            try {{
+                final Class<?> iface = Class.forName("android.content.pm.IPackageInstaller");
+                if (!iface.isInstance(raw)) {{
+                    return raw;
+                }}
+                final Object target = raw;
+                return java.lang.reflect.Proxy.newProxyInstance(
+                    iface.getClassLoader(),
+                    new Class<?>[]{{ iface }},
+                    new java.lang.reflect.InvocationHandler() {{
+                        @Override
+                        public Object invoke(Object proxy, java.lang.reflect.Method m, Object[] mArgs) throws Throwable {{
+                            String name = m.getName();
+                            if (mArgs != null && mArgs.length > 0 && (
+                                "getMySessions".equals(name) ||
+                                "createSession".equals(name) ||
+                                "updateSessionAppIcon".equals(name) ||
+                                "updateSessionAppLabel".equals(name) ||
+                                "abandonSession".equals(name) ||
+                                "openSession".equals(name) ||
+                                "getSessionInfo".equals(name) ||
+                                "uninstall".equals(name) ||
+                                "installExistingPackage".equals(name)
+                            )) {{
+                                String hostPkg = null;
+                                String appPkg = null;
+                                try {{
+                                    hostPkg = {host_pkg_expr};
+                                    appPkg = top.niunaijun.blackbox.app.BActivityThread.getAppPackageName();
+                                }} catch (Throwable ignored) {{
+                                }}
+                                if (hostPkg != null && !hostPkg.isEmpty()) {{
+                                    for (int i = 0; i < mArgs.length; i++) {{
+                                        if (mArgs[i] instanceof String && appPkg != null && appPkg.equals(mArgs[i])) {{
+                                            mArgs[i] = hostPkg;
+                                        }}
+                                    }}
+                                }}
+                            }}
+                            try {{
+                                return m.invoke(target, mArgs);
+                            }} catch (java.lang.reflect.InvocationTargetException ite) {{
+                                Throwable cause = ite.getCause() != null ? ite.getCause() : ite;
+                                if (cause instanceof SecurityException) {{
+                                    if ("getMySessions".equals(name) || "getAllSessions".equals(name) || "getStagedSessions".equals(name)) {{
+                                        try {{
+                                            Class<?> sliceCls = Class.forName("android.content.pm.ParceledListSlice");
+                                            java.lang.reflect.Method emptyM = sliceCls.getMethod("emptyList");
+                                            return emptyM.invoke(null);
+                                        }} catch (Throwable ignored) {{
+                                            try {{
+                                                Class<?> sliceCls = Class.forName("android.content.pm.ParceledListSlice");
+                                                return sliceCls.getConstructor(java.util.List.class).newInstance(new java.util.ArrayList<>());
+                                            }} catch (Throwable ignored2) {{
+                                                return null;
+                                            }}
+                                        }}
+                                    }}
+                                    if ("getSessionInfo".equals(name) || m.getReturnType() == Void.TYPE) {{
+                                        return null;
+                                    }}
+                                }}
+                                throw cause;
+                            }}
+                        }}
+                    }}
+                );
+            }} catch (Throwable ignored) {{
+                return raw;
+            }}
+        }}
+    }}
+"""
+    close_idx = orig.rfind("}")
+    if close_idx == -1:
+        return 0
+    updated = orig[:close_idx] + hook_code + "\n" + orig[close_idx:]
+    path.write_text(updated, encoding="utf-8")
+    print(f"PATCHED IPackageManagerProxy with _PsGetPackageInstaller in {path}")
+    return 1
+
+
 def log_diagnostic_sources(engine_dir: Path) -> None:
     """Print key BlackBoxCore/NativeCore/BPackageManagerService snippets for CI visibility."""
     java_candidates = [
         (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/BlackBoxCore.java", ["ensureProperInitialization", "Reflection.unseal"]),
         (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/core/NativeCore.java", ["disableHiddenApi"]),
         (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/core/system/pm/BPackageManagerService.java", ["installPackageAsUserLocked", "install finish:"]),
+        (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/fake/frameworks/BActivityManager.java", ["Failed to start activity after 3 retries"]),
     ]
     for p, needles in java_candidates:
         if not p.exists():
@@ -784,6 +1084,9 @@ def main() -> int:
     log_diagnostic_sources(engine_dir)
     patch_branding_strings(engine_dir)
     patch_java_hidden_fields(engine_dir)
+    patch_launcher_watchdog(engine_dir)
+    patch_bprocess_manager_null_bundle(engine_dir)
+    patch_package_installer_proxy(engine_dir)
 
     cpp_root = engine_dir / "Bcore/src/main/cpp"
     if not cpp_root.exists():

@@ -208,7 +208,7 @@ fun PocketSpaceApp(viewModel: SpaceViewModel) {
                     hasAllFilesAccess = state.hasAllFilesAccess,
                     engineLinked = state.engineLinked,
                     onBack = { viewModel.navigateBack() },
-                    onRefresh = viewModel::syncActiveSpaceApps,
+                    onRefresh = { viewModel.syncActiveSpaceApps() },
                     onRequestStorageAccess = requestStorageAccess,
                     onImportFileClick = openAnyFilePicker,
                     onImportApkClick = openApkPicker,
@@ -247,7 +247,7 @@ fun PocketSpaceApp(viewModel: SpaceViewModel) {
                             engineLinked = state.engineLinked,
                             isLocked = state.isActiveSpaceLocked,
                             onUnlock = viewModel::unlockActiveSpace,
-                            onRefreshApps = viewModel::syncActiveSpaceApps,
+                            onRefreshApps = { viewModel.syncActiveSpaceApps() },
                             onOpenInstaller = { viewModel.navigate(SpaceRoute.INSTALL) },
                             onOpenFiles = { viewModel.navigate(SpaceRoute.FILES) },
                             onOpenIsolation = { viewModel.navigate(SpaceRoute.ISOLATION) },
@@ -297,7 +297,23 @@ fun PocketSpaceApp(viewModel: SpaceViewModel) {
                             onRequestStorageAccess = requestStorageAccess,
                             onUpdateIsolation = viewModel::updateIsolation,
                             onClearCache = viewModel::clearActiveSpaceCache,
-                            onExportBackup = viewModel::exportActiveSpaceBackup
+                            onExportBackup = viewModel::exportActiveSpaceBackup,
+                            onRestartEngine = {
+                                viewModel.restartEngine {
+                                    val launchIntent = context.packageManager
+                                        .getLaunchIntentForPackage(context.packageName)
+                                        ?.apply {
+                                            addFlags(
+                                                android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                                                    android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK
+                                            )
+                                        }
+                                    if (launchIntent != null) {
+                                        runCatching { context.startActivity(launchIntent) }
+                                    }
+                                    android.os.Process.killProcess(android.os.Process.myPid())
+                                }
+                            }
                         )
 
                         else -> Unit

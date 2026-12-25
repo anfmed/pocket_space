@@ -16,8 +16,8 @@ android {
         minSdk = 26
         // Target API 28 when Bcore AAR is linked so guest APK dynamic loading works cleanly on Android 14/15
         targetSdk = if (hasBlackBoxAar) 28 else 34
-        versionCode = 6
-        versionName = "3.1.0"
+        versionCode = 7
+        versionName = "3.2.0"
 
         buildConfigField("boolean", "BLACKBOX_LINKED", hasBlackBoxAar.toString())
 

@@ -34,7 +34,8 @@ fun IsolationScreen(
     onRequestStorageAccess: () -> Unit,
     onUpdateIsolation: ((IsolationConfig) -> IsolationConfig) -> Unit,
     onClearCache: () -> Unit,
-    onExportBackup: () -> Unit
+    onExportBackup: () -> Unit,
+    onRestartEngine: () -> Unit
 ) {
     val iso = space.isolation
 
@@ -190,6 +191,13 @@ fun IsolationScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Spacer(Modifier.height(4.dp))
+                OutlinedButton(
+                    onClick = onRestartEngine,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Restart Engine (Fix Stuck Apps)")
+                }
             }
         }
 

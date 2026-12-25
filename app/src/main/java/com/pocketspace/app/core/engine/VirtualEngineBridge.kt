@@ -129,47 +129,66 @@ object BlackBoxVirtualEngine {
     }
 
     /**
-     * Distinguishes open-source microG GmsCore / Companion from Host Google Play / GMS,
-     * since both use the package names com.google.android.gms & com.android.vending.
+     * Distinguishes open-source microG GmsCore / Companion from Host Google Play / GMS
+     * WITHOUT triggering a giant getInstalledPackages(GET_ACTIVITIES) Binder reply.
      */
+    fun isMicroGFromApkPaths(
+        context: Context,
+        gmsApkPath: String?,
+        vendingApkPath: String?
+    ): Boolean {
+        val pm = context.packageManager
+        val paths = listOfNotNull(gmsApkPath, vendingApkPath).distinct()
+        for (apkPath in paths) {
+            val file = File(apkPath)
+            if (!file.exists()) continue
+            val isMicroG = runCatching {
+                val archive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageArchiveInfo(
+                        apkPath,
+                        PackageManager.PackageInfoFlags.of(PackageManager.GET_ACTIVITIES.toLong())
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageArchiveInfo(apkPath, PackageManager.GET_ACTIVITIES)
+                } ?: return@runCatching false
+
+                val label = archive.applicationInfo?.let { info ->
+                    info.sourceDir = apkPath
+                    info.publicSourceDir = apkPath
+                    runCatching { pm.getApplicationLabel(info).toString() }.getOrNull()
+                }
+                label?.contains("microg", ignoreCase = true) == true ||
+                    archive.versionName?.contains("microg", ignoreCase = true) == true ||
+                    archive.activities?.any { act ->
+                        act.name?.contains("microg", ignoreCase = true) == true
+                    } == true
+            }.getOrDefault(false)
+            if (isMicroG) return true
+        }
+        return false
+    }
+
     fun isMicroGPackageInstalled(context: Context, userId: Int): Boolean {
         val core = coreInstance() ?: return false
-        val pm = context.packageManager
         return runCatching {
-            @Suppress("UNCHECKED_CAST")
-            val pkgs = core.javaClass.getMethod(
-                "getInstalledPackages",
+            val gmsInfo = core.javaClass.getMethod(
+                "getPackageInfo",
+                String::class.java,
                 Int::class.javaPrimitiveType,
                 Int::class.javaPrimitiveType
-            ).invoke(core, PackageManager.GET_ACTIVITIES, userId) as? List<android.content.pm.PackageInfo>
-                ?: return@runCatching false
-            val gms = pkgs.firstOrNull { it.packageName == "com.google.android.gms" }
-            val vending = pkgs.firstOrNull { it.packageName == "com.android.vending" }
-            val hasMicroGActivity = listOfNotNull(gms, vending).any { pInfo ->
-                pInfo.activities?.any { act ->
-                    act.name?.contains("microg", ignoreCase = true) == true
-                } == true
-            }
-            if (hasMicroGActivity) return@runCatching true
-            // Fallback: check APK archive metadata inside BlackBox app dir
-            val gmsSrc = gms?.applicationInfo?.sourceDir ?: return@runCatching false
-            val archive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getPackageArchiveInfo(
-                    gmsSrc,
-                    PackageManager.PackageInfoFlags.of(PackageManager.GET_ACTIVITIES.toLong())
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                pm.getPackageArchiveInfo(gmsSrc, PackageManager.GET_ACTIVITIES)
-            }
-            val label = archive?.applicationInfo?.let { info ->
-                info.sourceDir = gmsSrc
-                info.publicSourceDir = gmsSrc
-                runCatching { pm.getApplicationLabel(info).toString() }.getOrNull()
-            }
-            label?.contains("microg", ignoreCase = true) == true ||
-                archive?.activities?.any { it.name?.contains("microg", ignoreCase = true) == true } == true ||
-                (gms.versionName?.contains("microg", ignoreCase = true) == true)
+            ).invoke(core, "com.google.android.gms", 0, userId) as? android.content.pm.PackageInfo
+            val vendingInfo = core.javaClass.getMethod(
+                "getPackageInfo",
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            ).invoke(core, "com.android.vending", 0, userId) as? android.content.pm.PackageInfo
+            isMicroGFromApkPaths(
+                context = context,
+                gmsApkPath = gmsInfo?.applicationInfo?.sourceDir,
+                vendingApkPath = vendingInfo?.applicationInfo?.sourceDir
+            )
         }.getOrDefault(false)
     }
 
@@ -358,6 +377,7 @@ object BlackBoxVirtualEngine {
                 info.packageName?.takeIf { it.isNotBlank() }?.let { names.add(it) }
             }
         }
+        if (names.isNotEmpty()) return names
         runCatching {
             @Suppress("UNCHECKED_CAST")
             val fromPkgs = core.javaClass.getMethod(
@@ -526,6 +546,41 @@ object BlackBoxVirtualEngine {
         }.getOrElse {
             EngineResult.Failure("Launch error: ${unwrapCauseMessage(it)}")
         }
+    }
+
+    fun stopPackage(packageName: String, userId: Int) {
+        val core = coreInstance() ?: return
+        runCatching {
+            core.javaClass.getMethod(
+                "stopPackage",
+                String::class.java,
+                Int::class.javaPrimitiveType
+            ).invoke(core, packageName, userId)
+        }
+    }
+
+    /**
+     * Kills stuck secondary engine processes (:black, :p0..:p99) owned by this app UID.
+     * Safe without root — Android lets an app terminate its own child processes.
+     */
+    fun killSecondaryProcesses(context: Context): Int {
+        var killed = 0
+        val prefix = "${context.packageName}:"
+        val myPid = android.os.Process.myPid()
+        runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+                ?: return@runCatching
+            am.runningAppProcesses?.forEach { proc ->
+                if (proc.pid != myPid && proc.processName?.startsWith(prefix) == true) {
+                    android.os.Process.killProcess(proc.pid)
+                    killed++
+                }
+            }
+        }
+        synchronized(ensuredUsers) {
+            ensuredUsers.clear()
+        }
+        return killed
     }
 
     /**

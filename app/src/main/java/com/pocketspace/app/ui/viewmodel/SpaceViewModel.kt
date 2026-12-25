@@ -79,6 +79,10 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<SpaceUiState> = _uiState.asStateFlow()
 
     private var activeTaskJob: Job? = null
+    private var syncJob: Job? = null
+    @Volatile
+    private var taskCancelRequested: Boolean = false
+    private var lastSyncMs: Long = 0L
 
     init {
         migrateLegacyFakeSeedIfNeeded()
@@ -92,7 +96,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
             hasAllFilesAccess = storageManager.hasAllFilesAccess(),
             spaceFiles = storageManager.listSpaceFiles(firstSpace.id, firstSpace.userId)
         )
-        syncActiveSpaceApps()
+        syncActiveSpaceApps(force = true)
         refreshHostApps()
     }
 
@@ -119,17 +123,18 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
                 route = route,
                 routeBackStack = updatedStack,
                 hasAllFilesAccess = storageManager.hasAllFilesAccess(),
-                spaceFiles = if (route == SpaceRoute.FILES || route == SpaceRoute.INSTALL) {
+                spaceFiles = if (route == SpaceRoute.FILES) {
                     storageManager.listSpaceFiles(active.id, active.userId)
                 } else {
                     state.spaceFiles
                 }
             )
         }
-        if (route == SpaceRoute.HOME || route == SpaceRoute.INSTALL) {
-            syncActiveSpaceApps()
+        val stale = System.currentTimeMillis() - lastSyncMs > SYNC_STALE_MS
+        if (route == SpaceRoute.HOME && (stale || _uiState.value.activeSpace.installedApps.isEmpty())) {
+            syncActiveSpaceApps(force = false)
         }
-        if (route == SpaceRoute.INSTALL) {
+        if (route == SpaceRoute.INSTALL && _uiState.value.hostApps.isEmpty()) {
             refreshHostApps()
         }
     }
@@ -183,6 +188,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
     fun buildAllFilesAccessIntent(): Intent = storageManager.buildAllFilesAccessIntent()
 
     fun cancelBusyTask() {
+        taskCancelRequested = true
         activeTaskJob?.cancel()
         activeTaskJob = null
         _uiState.update {
@@ -192,25 +198,44 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
                 message = "Task cancelled"
             )
         }
-        syncActiveSpaceApps()
+        syncActiveSpaceApps(force = true)
     }
 
-    fun syncActiveSpaceApps() {
+    fun restartEngine(onRestartReady: () -> Unit = {}) {
+        val context = getApplication<Application>()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                BlackBoxVirtualEngine.killSecondaryProcesses(context)
+            }
+            onRestartReady()
+        }
+    }
+
+    fun syncActiveSpaceApps(force: Boolean = true) {
+        if (!force && syncJob?.isActive == true) return
         val context = getApplication<Application>()
         val targetSpace = _uiState.value.activeSpace
-        viewModelScope.launch {
+        syncJob?.cancel()
+        syncJob = viewModelScope.launch {
             val sync = withContext(Dispatchers.IO) {
                 BlackBoxVirtualEngine.ensureSpaceUser(targetSpace.userId)
                 val apps = BlackBoxVirtualEngine.listInstalledApps(context, targetSpace.userId)
-                val pkgSet = BlackBoxVirtualEngine.listInstalledPackageNames(targetSpace.userId)
-                val gms = BlackBoxVirtualEngine.isGmsInstalled(targetSpace.userId)
-                val microG = BlackBoxVirtualEngine.isMicroGPackageInstalled(context, targetSpace.userId)
+                val pkgSet = apps.map { it.packageId }.toSet()
+                val gms = ("com.google.android.gms" in pkgSet) || BlackBoxVirtualEngine.isGmsInstalled(targetSpace.userId)
+                val gmsApkPath = apps.firstOrNull { it.packageId == "com.google.android.gms" }?.apkPath
+                val vendingApkPath = apps.firstOrNull { it.packageId == "com.android.vending" }?.apkPath
+                val microG = if (gmsApkPath != null || vendingApkPath != null) {
+                    BlackBoxVirtualEngine.isMicroGFromApkPaths(context, gmsApkPath, vendingApkPath)
+                } else {
+                    false
+                }
                 val store = "com.android.vending" in pkgSet
                 val aurora = "com.aurora.store" in pkgSet
                 val fdroid = "org.fdroid.fdroid" in pkgSet
                 val files = storageManager.listSpaceFiles(targetSpace.id, targetSpace.userId)
                 SyncResult(apps, gms, microG, store, aurora, fdroid, files)
             }
+            lastSyncMs = System.currentTimeMillis()
             _uiState.update { state ->
                 val updatedSpaces = state.spaces.map { sp ->
                     if (sp.id == targetSpace.id) sp.copy(installedApps = sync.apps) else sp
@@ -349,6 +374,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        taskCancelRequested = false
         activeTaskJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(busyTaskLabel = "Checking latest microG release...", downloadProgress = null)
@@ -370,11 +396,16 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
             val outcomes = mutableListOf<String>()
 
             for (asset in assets) {
+                if (taskCancelRequested) break
                 _uiState.update {
                     it.copy(busyTaskLabel = "Downloading ${asset.label}...", downloadProgress = 0)
                 }
                 val downloadResult = withContext(Dispatchers.IO) {
-                    OpenSourceInstaller.downloadApk(asset, apkDir) { p ->
+                    OpenSourceInstaller.downloadApk(
+                        asset = asset,
+                        destDir = apkDir,
+                        isCancelled = { taskCancelRequested }
+                    ) { p ->
                         val mb = formatMb(p.downloadedBytes)
                         val label = if (p.percent != null) {
                             "Downloading ${p.label} (${p.percent}% · $mb)"
@@ -386,6 +417,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
+                if (taskCancelRequested) break
                 val file = downloadResult.getOrNull()
                 if (file == null) {
                     val errMsg = downloadResult.exceptionOrNull()?.message ?: "unknown error"
@@ -448,6 +480,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        taskCancelRequested = false
         activeTaskJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(busyTaskLabel = "Checking $label on F-Droid...", downloadProgress = null)
@@ -466,7 +499,11 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
 
             val apkDir = File(storageManager.ensureSpaceDirectories(space.id), "apks")
             val apkFile = withContext(Dispatchers.IO) {
-                OpenSourceInstaller.downloadApk(asset, apkDir) { p ->
+                OpenSourceInstaller.downloadApk(
+                    asset = asset,
+                    destDir = apkDir,
+                    isCancelled = { taskCancelRequested }
+                ) { p ->
                     val mb = formatMb(p.downloadedBytes)
                     val progressLabel = if (p.percent != null) {
                         "Downloading $label (${p.percent}% · $mb)"
@@ -478,6 +515,10 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }.getOrElse { err ->
+                if (taskCancelRequested) {
+                    activeTaskJob = null
+                    return@launch
+                }
                 _uiState.update {
                     it.copy(
                         busyTaskLabel = null,
@@ -485,6 +526,11 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
                         message = "$label download failed: ${err.message}"
                     )
                 }
+                activeTaskJob = null
+                return@launch
+            }
+
+            if (taskCancelRequested) {
                 activeTaskJob = null
                 return@launch
             }
@@ -670,9 +716,13 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
     fun launchApp(packageId: String) {
         val space = _uiState.value.activeSpace
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                BlackBoxVirtualEngine.launchApp(packageId, space.userId)
-            }
+            val result = withTimeoutOrNull(LAUNCH_TIMEOUT_MS) {
+                withContext(Dispatchers.IO) {
+                    BlackBoxVirtualEngine.launchApp(packageId, space.userId)
+                }
+            } ?: EngineResult.Failure(
+                "Engine did not respond while opening $packageId. Open Isolation → Restart Engine to reset it."
+            )
             if (result is EngineResult.Failure || result is EngineResult.Unavailable) {
                 showMessage(resultMessage(result))
             }
@@ -779,5 +829,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
         private const val KEY_SCHEMA_VERSION = "schema_version"
         private const val CURRENT_SCHEMA_VERSION = 4
         private const val INSTALL_TIMEOUT_MS = 60_000L
+        private const val LAUNCH_TIMEOUT_MS = 8_000L
+        private const val SYNC_STALE_MS = 15_000L
     }
 }
