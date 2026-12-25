@@ -321,8 +321,10 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
-                val file = downloadResult.getOrElse { err ->
-                    outcomes.add("${asset.label}: download failed (${err.message})")
+                val file = downloadResult.getOrNull()
+                if (file == null) {
+                    val errMsg = downloadResult.exceptionOrNull()?.message ?: "unknown error"
+                    outcomes.add("${asset.label}: download failed ($errMsg)")
                     continue
                 }
 
